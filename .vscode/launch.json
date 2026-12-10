@@ -1,0 +1,125 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "type": "java",
+      "request": "launch",
+      "name": "Client",
+      "presentation": {
+        "group": "Mod Development - Skyfall",
+        "order": 0
+      },
+      "projectName": "Skyfall",
+      "mainClass": "net.neoforged.devlaunch.Main",
+      "args": [
+<<<<<<< HEAD
+        "@C:\\Users\\John\\Documents\\ChatGPT\\Civilizations Arise\\build\\moddev\\clientRunProgramArgs.txt"
+      ],
+      "vmArgs": [
+        "@C:\\Users\\John\\Documents\\ChatGPT\\Civilizations Arise\\build\\moddev\\clientRunVmArgs.txt",
+        "-Dfml.modFolders\u003dskyfall%%C:\\Users\\John\\Documents\\ChatGPT\\Civilizations Arise\\bin\\main"
+=======
+        "@C:\\Users\\John\\Skyfall\\build\\moddev\\clientRunProgramArgs.txt"
+      ],
+      "vmArgs": [
+        "@C:\\Users\\John\\Skyfall\\build\\moddev\\clientRunVmArgs.txt",
+        "-Dfml.modFolders\u003dskyfall%%C:\\Users\\John\\Skyfall\\bin\\main"
+>>>>>>> 15e79f986a556c6f8dd7ec9871028b2035f693ca
+      ],
+      "cwd": "${workspaceFolder}\\run",
+      "env": {},
+      "console": "internalConsole",
+      "shortenCommandLine": "none"
+    },
+    {
+      "type": "java",
+      "request": "launch",
+      "name": "Data",
+      "presentation": {
+        "group": "Mod Development - Skyfall",
+        "order": 1
+      },
+      "projectName": "Skyfall",
+      "mainClass": "net.neoforged.devlaunch.Main",
+      "args": [
+<<<<<<< HEAD
+        "@C:\\Users\\John\\Documents\\ChatGPT\\Civilizations Arise\\build\\moddev\\dataRunProgramArgs.txt"
+      ],
+      "vmArgs": [
+        "@C:\\Users\\John\\Documents\\ChatGPT\\Civilizations Arise\\build\\moddev\\dataRunVmArgs.txt",
+        "-Dfml.modFolders\u003dskyfall%%C:\\Users\\John\\Documents\\ChatGPT\\Civilizations Arise\\bin\\main"
+=======
+        "@C:\\Users\\John\\Skyfall\\build\\moddev\\dataRunProgramArgs.txt"
+      ],
+      "vmArgs": [
+        "@C:\\Users\\John\\Skyfall\\build\\moddev\\dataRunVmArgs.txt",
+        "-Dfml.modFolders\u003dskyfall%%C:\\Users\\John\\Skyfall\\bin\\main"
+>>>>>>> 15e79f986a556c6f8dd7ec9871028b2035f693ca
+      ],
+      "cwd": "${workspaceFolder}\\run",
+      "env": {},
+      "console": "internalConsole",
+      "shortenCommandLine": "none"
+    },
+    {
+      "type": "java",
+      "request": "launch",
+      "name": "GameTestServer",
+      "presentation": {
+        "group": "Mod Development - Skyfall",
+        "order": 2
+      },
+      "projectName": "Skyfall",
+      "mainClass": "net.neoforged.devlaunch.Main",
+      "args": [
+<<<<<<< HEAD
+        "@C:\\Users\\John\\Documents\\ChatGPT\\Civilizations Arise\\build\\moddev\\gameTestServerRunProgramArgs.txt"
+      ],
+      "vmArgs": [
+        "@C:\\Users\\John\\Documents\\ChatGPT\\Civilizations Arise\\build\\moddev\\gameTestServerRunVmArgs.txt",
+        "-Dfml.modFolders\u003dskyfall%%C:\\Users\\John\\Documents\\ChatGPT\\Civilizations Arise\\bin\\main"
+=======
+        "@C:\\Users\\John\\Skyfall\\build\\moddev\\gameTestServerRunProgramArgs.txt"
+      ],
+      "vmArgs": [
+        "@C:\\Users\\John\\Skyfall\\build\\moddev\\gameTestServerRunVmArgs.txt",
+        "-Dfml.modFolders\u003dskyfall%%C:\\Users\\John\\Skyfall\\bin\\main"
+>>>>>>> 15e79f986a556c6f8dd7ec9871028b2035f693ca
+      ],
+      "cwd": "${workspaceFolder}\\run",
+      "env": {},
+      "console": "internalConsole",
+      "shortenCommandLine": "none"
+    },
+    {
+      "type": "java",
+      "request": "launch",
+      "name": "Server",
+      "presentation": {
+        "group": "Mod Development - Skyfall",
+        "order": 3
+      },
+      "projectName": "Skyfall",
+      "mainClass": "net.neoforged.devlaunch.Main",
+      "args": [
+<<<<<<< HEAD
+        "@C:\\Users\\John\\Documents\\ChatGPT\\Civilizations Arise\\build\\moddev\\serverRunProgramArgs.txt"
+      ],
+      "vmArgs": [
+        "@C:\\Users\\John\\Documents\\ChatGPT\\Civilizations Arise\\build\\moddev\\serverRunVmArgs.txt",
+        "-Dfml.modFolders\u003dskyfall%%C:\\Users\\John\\Documents\\ChatGPT\\Civilizations Arise\\bin\\main"
+=======
+        "@C:\\Users\\John\\Skyfall\\build\\moddev\\serverRunProgramArgs.txt"
+      ],
+      "vmArgs": [
+        "@C:\\Users\\John\\Skyfall\\build\\moddev\\serverRunVmArgs.txt",
+        "-Dfml.modFolders\u003dskyfall%%C:\\Users\\John\\Skyfall\\bin\\main"
+>>>>>>> 15e79f986a556c6f8dd7ec9871028b2035f693ca
+      ],
+      "cwd": "${workspaceFolder}\\run",
+      "env": {},
+      "console": "internalConsole",
+      "shortenCommandLine": "none"
+    }
+  ]
+}

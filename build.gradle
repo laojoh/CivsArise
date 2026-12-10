@@ -1,0 +1,23 @@
+plugins { id 'java-library'; id 'net.neoforged.moddev' version '2.0.148' }
+version = mod_version
+group = mod_group_id
+base { archivesName = mod_id }
+java { toolchain { languageVersion = JavaLanguageVersion.of(21) } }
+neoForge {
+ version = neo_version
+ runs {
+  configureEach { systemProperty 'neoforge.enabledGameTestNamespaces', mod_id; logLevel = org.slf4j.event.Level.INFO }
+  client { client() }
+  server { server(); programArgument '--nogui' }
+  gameTestServer { type = 'gameTestServer' }
+  data { data(); programArguments.addAll '--mod', mod_id, '--all', '--output', file('src/generated/resources/').getAbsolutePath(), '--existing', file('src/main/resources/').getAbsolutePath() }
+ }
+ mods { "${mod_id}" { sourceSet sourceSets.main } }
+}
+sourceSets.main.resources { srcDir 'src/generated/resources' }
+tasks.withType(ProcessResources).configureEach {
+ def props = [minecraft_version:minecraft_version, minecraft_version_range:minecraft_version_range, neo_version:neo_version, loader_version_range:loader_version_range, mod_id:mod_id, mod_name:mod_name, mod_license:mod_license, mod_version:mod_version]
+ inputs.properties props
+ filesMatching(['META-INF/neoforge.mods.toml']) { expand props }
+}
+tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
