@@ -1,0 +1,536 @@
+<div id="kingdom-layout-prototype">
+  <h2>Kingdom layout</h2>
+  <div class="viz-controls">
+    <label class="form-label">
+      Tier
+      <select class="form-select" id="kingdom-tier">
+        <option value="1">I</option>
+        <option value="2">II</option>
+        <option value="3">III</option>
+        <option value="4">IV</option>
+        <option value="5">V</option>
+        <option value="6">VI</option>
+        <option value="7">VII</option>
+      </select>
+    </label>
+    <label class="form-label">
+      Population
+      <input class="form-control" id="kingdom-population" type="number" min="40" max="50" value="45">
+    </label>
+    <button class="btn btn-primary" id="kingdom-generate" type="button">Generate layout</button>
+  </div>
+
+  <p id="kingdom-summary" aria-live="polite"></p>
+  <p id="kingdom-wall-direction" aria-live="polite"></p>
+
+  <svg id="kingdom-map" viewBox="0 0 37 37" role="img" aria-label="Randomized kingdom layout"></svg>
+
+  <div class="viz-row" aria-label="Map legend">
+    <span><i class="kingdom-swatch kingdom-wall"></i>Wall (one tile, diagonal-safe)</span>
+    <span><i class="kingdom-swatch kingdom-road"></i>Road (5 blocks wide)</span>
+    <span><i class="kingdom-swatch kingdom-house"></i>House</span>
+    <span><i class="kingdom-swatch kingdom-center"></i>Castle / center</span>
+    <span><i class="kingdom-swatch kingdom-gate"></i>T7 gate (outside east → inside west)</span>
+  </div>
+
+  <style>
+    #kingdom-layout-prototype {
+      display: grid;
+      gap: calc(var(--font-size-base) * 0.75);
+      color: var(--foreground);
+    }
+    #kingdom-layout-prototype .viz-controls {
+      align-items: end;
+    }
+    #kingdom-layout-prototype .form-label {
+      display: grid;
+      gap: calc(var(--font-size-base) * 0.25);
+    }
+    #kingdom-layout-prototype #kingdom-map {
+      display: block;
+      width: min(100%, 560px);
+      height: auto;
+      margin-inline: auto;
+    }
+    #kingdom-layout-prototype .kingdom-cell {
+      stroke: var(--border);
+      stroke-width: 0.035;
+    }
+    #kingdom-layout-prototype .kingdom-ground { fill: var(--green); opacity: 0.22; }
+    #kingdom-layout-prototype .kingdom-road { fill: var(--muted); }
+    #kingdom-layout-prototype .kingdom-wall { fill: var(--foreground); }
+    #kingdom-layout-prototype .kingdom-house { fill: var(--orange); }
+    #kingdom-layout-prototype .kingdom-center { fill: var(--purple); }
+    #kingdom-layout-prototype .kingdom-gate { fill: var(--yellow); }
+    #kingdom-layout-prototype .kingdom-label {
+      fill: var(--background);
+      font-size: 0.78px;
+      font-weight: 500;
+      text-anchor: middle;
+      dominant-baseline: central;
+      pointer-events: none;
+    }
+    #kingdom-layout-prototype .viz-row {
+      gap: calc(var(--font-size-base) * 0.75);
+      justify-content: center;
+    }
+    #kingdom-layout-prototype .viz-row span {
+      display: inline-flex;
+      align-items: center;
+      gap: calc(var(--font-size-base) * 0.25);
+    }
+    #kingdom-layout-prototype .kingdom-swatch {
+      display: inline-block;
+      width: 0.8em;
+      height: 0.8em;
+      border-radius: 0.15em;
+    }
+    #kingdom-layout-prototype .kingdom-swatch.kingdom-wall { background: var(--foreground); }
+    #kingdom-layout-prototype .kingdom-swatch.kingdom-road { background: var(--muted); }
+    #kingdom-layout-prototype .kingdom-swatch.kingdom-house { background: var(--orange); }
+    #kingdom-layout-prototype .kingdom-swatch.kingdom-center { background: var(--purple); }
+    #kingdom-layout-prototype .kingdom-swatch.kingdom-gate { background: var(--yellow); }
+  </style>
+
+  <script>
+    (() => {
+      const root = document.getElementById("kingdom-layout-prototype");
+      const tierSelect = root.querySelector("#kingdom-tier");
+      const populationInput = root.querySelector("#kingdom-population");
+      const generateButton = root.querySelector("#kingdom-generate");
+      const summary = root.querySelector("#kingdom-summary");
+      const wallDirection = root.querySelector("#kingdom-wall-direction");
+      const svg = root.querySelector("#kingdom-map");
+      const svgNamespace = "http://www.w3.org/2000/svg";
+      const tierRanges = {
+        1: [40, 50], 2: [50, 80], 3: [80, 100], 4: [110, 130],
+        5: [120, 150], 6: [130, 160], 7: [150, 180]
+      };
+      const boardSize = 37;
+
+      function randomInt(min, max) {
+        return Math.floor(Math.random() * (max - min + 1)) + min;
+      }
+
+      function key(x, y) {
+        return `${x},${y}`;
+      }
+
+      function neighbors(x, y) {
+        return [[x, y - 1], [x + 1, y], [x, y + 1], [x - 1, y]];
+      }
+
+      function shuffle(values) {
+        const result = [...values];
+        for (let i = result.length - 1; i > 0; i--) {
+          const j = randomInt(0, i);
+          [result[i], result[j]] = [result[j], result[i]];
+        }
+        return result;
+      }
+
+      function makeFootprint(population) {
+        const growth = Math.round((population - 40) / 140 * 10);
+        const width = Math.min(33, 23 + growth + randomInt(-2, 2));
+        const height = Math.min(33, 23 + growth + randomInt(-2, 2));
+        const left = Math.floor((boardSize - width) / 2);
+        const top = Math.floor((boardSize - height) / 2);
+        const mask = Array.from({ length: boardSize }, () => Array(boardSize).fill(false));
+        const centerX = left + (width - 1) / 2;
+        const centerY = top + (height - 1) / 2;
+        const radiusX = (width - 1) / 2;
+        const radiusY = (height - 1) / 2;
+        const curve = 3.0 + Math.random() * 0.4;
+        const phase = Math.random() * Math.PI * 2;
+
+        for (let y = top; y < top + height; y++) {
+          for (let x = left; x < left + width; x++) {
+            const nx = (x - centerX) / radiusX;
+            const ny = (y - centerY) / radiusY;
+            const angle = Math.atan2(ny, nx);
+            const roundedDistance = (Math.pow(Math.abs(nx), curve) + Math.pow(Math.abs(ny), curve)) ** (1 / curve);
+            const gentleVariation = 1 + 0.035 * Math.sin(angle * 3 + phase)
+              + 0.025 * Math.sin(angle * 5 - phase);
+            mask[y][x] = roundedDistance <= gentleVariation;
+          }
+        }
+
+        return mask;
+      }
+
+      function findGate(mask, interior, direction) {
+        const cells = [];
+        for (let y = 1; y < boardSize - 1; y++) {
+          for (let x = 1; x < boardSize - 1; x++) {
+            if (!mask[y][x]) continue;
+            const outerBoundary = direction === "N" ? !mask[y - 1][x]
+              : direction === "S" ? !mask[y + 1][x]
+              : direction === "E" ? !mask[y][x + 1] : !mask[y][x - 1];
+            if (!outerBoundary) continue;
+            const [insideX, insideY] = direction === "N" ? [x, y + 1]
+              : direction === "S" ? [x, y - 1]
+              : direction === "E" ? [x - 1, y] : [x + 1, y];
+            if (interior[insideY]?.[insideX]) cells.push({ x, y, insideX, insideY, direction });
+          }
+        }
+        const center = boardSize / 2;
+        cells.sort((a, b) => Math.abs((direction === "N" || direction === "S" ? a.x : a.y) - center)
+          - Math.abs((direction === "N" || direction === "S" ? b.x : b.y) - center));
+        return cells.length ? cells[randomInt(0, Math.min(2, cells.length - 1))] : null;
+      }
+
+      function findPath(mask, start, goal, blocked = new Set()) {
+        function oneBendPath(horizontalFirst) {
+          const path = [{ x: start.x, y: start.y }];
+          let x = start.x;
+          let y = start.y;
+          const moveTo = (axis, target) => {
+            while ((axis === "x" ? x : y) !== target) {
+              if (axis === "x") x += Math.sign(target - x);
+              else y += Math.sign(target - y);
+              const pointKey = key(x, y);
+              if (!mask[y]?.[x] || (blocked.has(pointKey) && !(x === goal.x && y === goal.y))) return false;
+              path.push({ x, y });
+            }
+            return true;
+          };
+          const firstAxis = horizontalFirst ? "x" : "y";
+          const secondAxis = horizontalFirst ? "y" : "x";
+          if (!moveTo(firstAxis, horizontalFirst ? goal.x : goal.y)) return null;
+          if (!moveTo(secondAxis, horizontalFirst ? goal.y : goal.x)) return null;
+          return path;
+        }
+
+        const cleanOptions = [oneBendPath(true), oneBendPath(false)].filter(Boolean);
+        if (cleanOptions.length) return cleanOptions[randomInt(0, cleanOptions.length - 1)];
+
+        // Rare fallback for an irregular edge: keep the path orthogonal and route around obstacles.
+        const startKey = key(start.x, start.y);
+        const goalKey = key(goal.x, goal.y);
+        const queue = [[start.x, start.y]];
+        const previous = new Map([[startKey, null]]);
+        for (let index = 0; index < queue.length; index++) {
+          const [x, y] = queue[index];
+          if (key(x, y) === goalKey) break;
+          for (const [nx, ny] of shuffle(neighbors(x, y))) {
+            if (nx < 0 || ny < 0 || nx >= boardSize || ny >= boardSize || !mask[ny][nx]) continue;
+            const nextKey = key(nx, ny);
+            if (blocked.has(nextKey) || previous.has(nextKey)) continue;
+            previous.set(nextKey, key(x, y));
+            queue.push([nx, ny]);
+          }
+        }
+        if (!previous.has(goalKey)) return [];
+        const path = [];
+        let cursor = goalKey;
+        while (cursor !== null) {
+          const [x, y] = cursor.split(",").map(Number);
+          path.push({ x, y });
+          cursor = previous.get(cursor);
+        }
+        return path.reverse();
+      }
+
+      function insideRect(mask, x, y, width, height) {
+        for (let cy = y; cy < y + height; cy++) {
+          for (let cx = x; cx < x + width; cx++) {
+            if (cx < 0 || cy < 0 || cx >= boardSize || cy >= boardSize || !mask[cy][cx]) return false;
+          }
+        }
+        return true;
+      }
+
+      function traceWallGeometry(mask) {
+        const edges = [];
+        const addEdge = (startX, startY, endX, endY, direction) => {
+          edges.push({ id: edges.length, start: { x: startX, y: startY }, end: { x: endX, y: endY }, direction });
+        };
+        for (let y = 0; y < boardSize; y++) for (let x = 0; x < boardSize; x++) {
+          if (!mask[y][x]) continue;
+          if (!mask[y - 1]?.[x]) addEdge(x, y, x + 1, y, "E");
+          if (!mask[y][x + 1]) addEdge(x + 1, y, x + 1, y + 1, "S");
+          if (!mask[y + 1]?.[x]) addEdge(x + 1, y + 1, x, y + 1, "W");
+          if (!mask[y][x - 1]) addEdge(x, y + 1, x, y, "N");
+        }
+
+        const outgoing = new Map();
+        for (const edge of edges) {
+          const vertex = key(edge.start.x, edge.start.y);
+          if (!outgoing.has(vertex)) outgoing.set(vertex, []);
+          outgoing.get(vertex).push(edge);
+        }
+        const directionNumber = { E: 0, S: 1, W: 2, N: 3 };
+        const cornerForTurn = { "ES": "NE", "SW": "SE", "WN": "SW", "NE": "NW" };
+        const wallsConnectedByCorner = {
+          NW: ["N", "W"], NE: ["N", "E"], SE: ["S", "E"], SW: ["S", "W"]
+        };
+        const rotationForCorner = {
+          NW: "NONE", NE: "CLOCKWISE_90", SE: "CLOCKWISE_180", SW: "COUNTERCLOCKWISE_90"
+        };
+        const unused = new Set(edges.map(edge => edge.id));
+        const loops = [];
+        while (unused.size) {
+          const start = edges.find(edge => unused.has(edge.id));
+          const loop = [];
+          let current = start;
+          while (current && unused.has(current.id)) {
+            loop.push(current);
+            unused.delete(current.id);
+            if (key(current.end.x, current.end.y) === key(start.start.x, start.start.y)) break;
+            const choices = (outgoing.get(key(current.end.x, current.end.y)) || []).filter(edge => unused.has(edge.id));
+            choices.sort((a, b) => {
+              const turnA = (directionNumber[a.direction] - directionNumber[current.direction] + 4) % 4;
+              const turnB = (directionNumber[b.direction] - directionNumber[current.direction] + 4) % 4;
+              const rank = turn => turn === 1 ? 0 : turn === 0 ? 1 : turn === 3 ? 2 : 3;
+              return rank(turnA) - rank(turnB);
+            });
+            current = choices[0];
+          }
+          if (loop.length) loops.push(loop);
+        }
+
+        const runs = [];
+        const corners = [];
+        for (const loop of loops) {
+          const loopRuns = [];
+          for (const edge of loop) {
+            const previous = loopRuns[loopRuns.length - 1];
+            if (previous && previous.direction === edge.direction) {
+              previous.lengthTiles++;
+              previous.end = edge.end;
+            } else {
+              loopRuns.push({ direction: edge.direction, start: edge.start, end: edge.end, lengthTiles: 1 });
+            }
+          }
+          if (loopRuns.length > 1 && loopRuns[0].direction === loopRuns[loopRuns.length - 1].direction) {
+            const last = loopRuns.pop();
+            loopRuns[0].start = last.start;
+            loopRuns[0].lengthTiles += last.lengthTiles;
+          }
+          for (let i = 0; i < loopRuns.length; i++) {
+            const run = loopRuns[i];
+            const next = loopRuns[(i + 1) % loopRuns.length];
+            const axis = run.direction === "N" || run.direction === "S" ? "NS" : "EW";
+            runs.push({
+              structure: "civilizationsarise:t_wall",
+              axis,
+              rotation: axis === "NS" ? "NONE" : "CLOCKWISE_90",
+              lengthBlocks: run.lengthTiles * 5,
+              start: run.start,
+              end: run.end
+            });
+            const corner = cornerForTurn[run.direction + next.direction];
+            if (corner) corners.push({
+              structure: "civilizationsarise:t_wallcorner",
+              direction: corner,
+              connects: wallsConnectedByCorner[corner],
+              rotation: rotationForCorner[corner],
+              position: run.end
+            });
+          }
+        }
+        return { runs, corners };
+      }
+
+      function generateLayout(tier, population) {
+        const mask = makeFootprint(population);
+        const interior = Array.from({ length: boardSize }, () => Array(boardSize).fill(false));
+        const walls = new Set();
+        for (let y = 0; y < boardSize; y++) for (let x = 0; x < boardSize; x++) {
+          if (!mask[y][x]) continue;
+          // The 8-neighbor check keeps a full wall tile between the interior and exterior at diagonal corners too.
+          let surroundedDiagonally = true;
+          for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            if (!mask[y + dy]?.[x + dx]) surroundedDiagonally = false;
+          }
+          if (surroundedDiagonally) interior[y][x] = true;
+          else walls.add(key(x, y));
+        }
+        // The T7 gate template runs north–south and its opening faces east–west.
+        // Keep its outside on the east and its inside on the west.
+        const gate = findGate(mask, interior, "E");
+        const points = [];
+        for (let y = 0; y < boardSize; y++) {
+          for (let x = 0; x < boardSize; x++) if (interior[y][x]) points.push({ x, y });
+        }
+        const center = { x: Math.round(points.reduce((sum, p) => sum + p.x, 0) / points.length),
+          y: Math.round(points.reduce((sum, p) => sum + p.y, 0) / points.length) };
+        const hub = points.sort((a, b) => Math.abs(a.x - center.x) + Math.abs(a.y - center.y)
+          - Math.abs(b.x - center.x) - Math.abs(b.y - center.y))[0];
+        const roads = new Set();
+        const gateCells = new Map();
+        if (gate) {
+          gateCells.set(key(gate.x, gate.y), gate.direction);
+          walls.delete(key(gate.x, gate.y));
+          roads.add(key(gate.x, gate.y));
+          const path = findPath(interior, { x: gate.insideX, y: gate.insideY }, hub);
+          for (const point of path) roads.add(key(point.x, point.y));
+        }
+        const wallGeometry = traceWallGeometry(mask);
+
+        const centerWidth = tier === 7 ? 9 : 5;
+        const centerHeight = tier === 7 ? 7 : 5;
+        const centerCandidates = [];
+        for (let y = 2; y < boardSize - centerHeight - 2; y++) {
+          for (let x = 2; x < boardSize - centerWidth - 2; x++) {
+            if (!insideRect(interior, x, y, centerWidth, centerHeight)) continue;
+            let touchesRoad = false;
+            for (let cy = y; cy < y + centerHeight; cy++) for (let cx = x; cx < x + centerWidth; cx++) {
+              if (roads.has(key(cx, cy)) || walls.has(key(cx, cy))) touchesRoad = true;
+            }
+            if (!touchesRoad) centerCandidates.push({ x, y });
+          }
+        }
+        const centerPlace = centerCandidates.length
+          ? centerCandidates[randomInt(0, centerCandidates.length - 1)] : { x: center.x, y: center.y };
+        const centerCells = new Set();
+        for (let y = centerPlace.y; y < centerPlace.y + centerHeight; y++) {
+          for (let x = centerPlace.x; x < centerPlace.x + centerWidth; x++) centerCells.add(key(x, y));
+        }
+        const centerEdges = [];
+        for (let x = centerPlace.x; x < centerPlace.x + centerWidth; x++) {
+          centerEdges.push({ x, y: centerPlace.y - 1 }, { x, y: centerPlace.y + centerHeight });
+        }
+        for (let y = centerPlace.y; y < centerPlace.y + centerHeight; y++) {
+          centerEdges.push({ x: centerPlace.x - 1, y }, { x: centerPlace.x + centerWidth, y });
+        }
+        const centerEdge = centerEdges.filter(point => point.x >= 0 && point.y >= 0
+          && point.x < boardSize && point.y < boardSize && interior[point.y][point.x] && !walls.has(key(point.x, point.y)))
+          .sort((a, b) => Math.abs(a.x - hub.x) + Math.abs(a.y - hub.y)
+            - Math.abs(b.x - hub.x) - Math.abs(b.y - hub.y))[0];
+        const branch = centerEdge ? findPath(interior, hub, centerEdge, centerCells) : [];
+        for (const point of branch) roads.add(key(point.x, point.y));
+
+        const blockedForHouses = new Set([...walls, ...roads, ...centerCells]);
+        const houseSpots = [];
+        for (let y = 1; y < boardSize - 2; y++) for (let x = 1; x < boardSize - 2; x++) {
+          if (!insideRect(interior, x, y, 2, 2)) continue;
+          let blocked = false;
+          for (let cy = y - 1; cy <= y + 2; cy++) for (let cx = x - 1; cx <= x + 2; cx++) {
+            if (blockedForHouses.has(key(cx, cy))) blocked = true;
+          }
+          if (!blocked) houseSpots.push({ x, y, variant: randomInt(1, 3) });
+        }
+        const houseCount = Math.ceil(population / 5);
+        const houses = [];
+        for (const spot of shuffle(houseSpots)) {
+          if (houses.length >= houseCount) break;
+          let overlaps = false;
+          for (const house of houses) {
+            if (Math.abs(house.x - spot.x) < 3 && Math.abs(house.y - spot.y) < 3) overlaps = true;
+          }
+          if (!overlaps) houses.push(spot);
+        }
+
+        return { mask, interior, walls, wallGeometry, roads, gates: gateCells, centerCells, centerPlace,
+          centerWidth, centerHeight, houses, population, tier };
+      }
+
+      function addRect(group, x, y, width, height, className, label) {
+        const rect = document.createElementNS(svgNamespace, "rect");
+        rect.setAttribute("x", x + 0.06);
+        rect.setAttribute("y", y + 0.06);
+        rect.setAttribute("width", width - 0.12);
+        rect.setAttribute("height", height - 0.12);
+        rect.setAttribute("rx", "0.08");
+        rect.setAttribute("class", `kingdom-cell ${className}`);
+        group.appendChild(rect);
+        if (label) {
+          const text = document.createElementNS(svgNamespace, "text");
+          text.setAttribute("x", x + width / 2);
+          text.setAttribute("y", y + height / 2);
+          text.setAttribute("class", "kingdom-label");
+          text.textContent = label;
+          group.appendChild(text);
+        }
+      }
+
+      function drawLayout(layout) {
+        svg.replaceChildren();
+        const ground = document.createElementNS(svgNamespace, "g");
+        const roads = document.createElementNS(svgNamespace, "g");
+        const walls = document.createElementNS(svgNamespace, "g");
+        const buildings = document.createElementNS(svgNamespace, "g");
+        for (let y = 0; y < boardSize; y++) for (let x = 0; x < boardSize; x++) {
+          if (layout.mask[y][x]) addRect(ground, x, y, 1, 1, "kingdom-ground", "");
+        }
+        for (const value of layout.roads) {
+          const [x, y] = value.split(",").map(Number);
+          addRect(roads, x, y, 1, 1, "kingdom-road", "");
+        }
+        for (const value of layout.walls) {
+          const [x, y] = value.split(",").map(Number);
+          addRect(walls, x, y, 1, 1, "kingdom-wall", "");
+        }
+        for (const house of layout.houses) addRect(buildings, house.x, house.y, 2, 2, "kingdom-house", `H${house.variant}`);
+        addRect(buildings, layout.centerPlace.x, layout.centerPlace.y,
+          layout.centerWidth, layout.centerHeight, "kingdom-center", "C");
+        for (const [value, direction] of layout.gates) {
+          const [x, y] = value.split(",").map(Number);
+          addRect(buildings, x, y, 1, 1, "kingdom-gate", direction);
+        }
+        svg.append(ground, roads, walls, buildings);
+        const perimeterBlocks = layout.walls.size * 5;
+        summary.textContent = `Tier ${["I", "II", "III", "IV", "V", "VI", "VII"][layout.tier - 1]} · ${layout.population} people · ${layout.houses.length} houses · about ${perimeterBlocks} blocks of wall`;
+        const nsRuns = layout.wallGeometry.runs.filter(run => run.axis === "NS").length;
+        const ewRuns = layout.wallGeometry.runs.filter(run => run.axis === "EW").length;
+        const minStraightGap = Math.min(...layout.wallGeometry.runs.map(run => run.lengthBlocks));
+        const cornerCounts = Object.fromEntries(["NW", "NE", "SE", "SW"].map(direction => [
+          direction, layout.wallGeometry.corners.filter(corner => corner.direction === direction).length
+        ]));
+        wallDirection.textContent = `t_wall: NS / NONE ${nsRuns} runs · EW / CLOCKWISE_90 ${ewRuns} runs · t_wallcorner base NW: NW(N+W) ${cornerCounts.NW}, NE(N+E) ${cornerCounts.NE}, SE(S+E) ${cornerCounts.SE}, SW(S+W) ${cornerCounts.SW} · min straight wall between corners: ${minStraightGap} blocks`;
+        svg.setAttribute("aria-label", `Tier ${layout.tier} kingdom plan with ${layout.population} people, one east-facing T7 gate, ${layout.houses.length} houses, five-block-wide roads, walls, and a central landmark.`);
+      }
+
+      function updatePopulationRange() {
+        const [min, max] = tierRanges[tierSelect.value];
+        populationInput.min = min;
+        populationInput.max = max;
+        populationInput.value = Math.min(max, Math.max(min, Number(populationInput.value) || min));
+      }
+
+      function saveWidgetState() {
+        const result = window.openai?.setWidgetState?.({
+          modelContent: {
+            tier: Number(tierSelect.value),
+            population: Number(populationInput.value)
+          }
+        });
+        result?.catch(() => {});
+      }
+
+      function restoreWidgetState(widgetState) {
+        const saved = widgetState?.modelContent;
+        if (!saved || !tierRanges[saved.tier]) return false;
+        tierSelect.value = String(saved.tier);
+        updatePopulationRange();
+        if (Number.isFinite(saved.population)) {
+          const [min, max] = tierRanges[saved.tier];
+          populationInput.value = Math.min(max, Math.max(min, saved.population));
+        }
+        return true;
+      }
+
+      tierSelect.addEventListener("change", updatePopulationRange);
+      populationInput.addEventListener("change", () => {
+        const [min, max] = tierRanges[tierSelect.value];
+        populationInput.value = Math.min(max, Math.max(min, Number(populationInput.value) || min));
+      });
+      generateButton.addEventListener("click", () => {
+        const [min, max] = tierRanges[tierSelect.value];
+        const population = Math.min(max, Math.max(min, Number(populationInput.value) || min));
+        populationInput.value = population;
+        drawLayout(generateLayout(Number(tierSelect.value), population));
+        saveWidgetState();
+      });
+      restoreWidgetState(window.openai?.widgetState);
+      drawLayout(generateLayout(Number(tierSelect.value), Number(populationInput.value)));
+      window.addEventListener("openai:set_globals", event => {
+        if (restoreWidgetState(event.detail?.globals?.widgetState)) {
+          drawLayout(generateLayout(Number(tierSelect.value), Number(populationInput.value)));
+        }
+      });
+    })();
+  </script>
+</div>

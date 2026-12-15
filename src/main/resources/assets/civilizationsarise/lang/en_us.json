@@ -1,0 +1,8 @@
+{
+  "command.civilizationsarise.tier.result": "Estimated civilization tier here: Tier %s (%s blocks from world origin).",
+  "command.civilizationsarise.tier.overworld_only": "Civilization tier estimates are currently available only in the Overworld.",
+  "key.categories.civilizationsarise": "Civilizations Arise",
+  "key.civilizationsarise.npc_orders": "Open NPC Orders",
+  "item.civilizationsarise.basic_npc_spawn_egg": "Basic NPC Spawn Egg",
+  "entity.civilizationsarise.basic_npc": "Basic NPC"
+}

@@ -1,6 +1,6 @@
 # CivsArise
 
-CivsArise is a Minecraft 1.21.1 NeoForge mod project. The current source in this repository is the Skyfall project being used as the starting codebase; its existing entities and assets have not yet been converted into civilization gameplay.
+CivsArise is a Minecraft 1.21.1 NeoForge mod about exploring and conquering naturally generated civilizations with friends.
 
 ## Planned direction
 
@@ -9,6 +9,10 @@ CivsArise is a Minecraft 1.21.1 NeoForge mod project. The current source in this
 - Add player-recruited NPCs and multiplayer-safe ownership.
 - Allow eligible AI civilizations to launch raids, with warnings as armies approach.
 - Keep Create compatibility optional for the core mod.
+
+## First prototype
+
+Use `/civs tier` in the Overworld to inspect the estimated civilization tier at your current position. Tiers rise with distance from `(0, 0)`. Each 5,000-block band blends into the next tier using a stable location-and-seed roll. These distances are tuning values for the prototype.
 
 ## Development
 
