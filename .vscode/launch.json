@@ -12,11 +12,11 @@
       "projectName": "CivsArise",
       "mainClass": "net.neoforged.devlaunch.Main",
       "args": [
-        "@C:\\Users\\John\\Documents\\ChatGPT\\Civilizations Arise\\build\\moddev\\clientRunProgramArgs.txt"
+        "@C:\\Users\\johne\\CivsArise\\build\\moddev\\clientRunProgramArgs.txt"
       ],
       "vmArgs": [
-        "@C:\\Users\\John\\Documents\\ChatGPT\\Civilizations Arise\\build\\moddev\\clientRunVmArgs.txt",
-        "-Dfml.modFolders\u003dcivilizationsarise%%C:\\Users\\John\\Documents\\ChatGPT\\Civilizations Arise\\bin\\main"
+        "@C:\\Users\\johne\\CivsArise\\build\\moddev\\clientRunVmArgs.txt",
+        "-Dfml.modFolders\u003dcivilizationsarise%%C:\\Users\\johne\\CivsArise\\bin\\main"
       ],
       "cwd": "${workspaceFolder}\\run",
       "env": {},
@@ -34,11 +34,11 @@
       "projectName": "CivsArise",
       "mainClass": "net.neoforged.devlaunch.Main",
       "args": [
-        "@C:\\Users\\John\\Documents\\ChatGPT\\Civilizations Arise\\build\\moddev\\dataRunProgramArgs.txt"
+        "@C:\\Users\\johne\\CivsArise\\build\\moddev\\dataRunProgramArgs.txt"
       ],
       "vmArgs": [
-        "@C:\\Users\\John\\Documents\\ChatGPT\\Civilizations Arise\\build\\moddev\\dataRunVmArgs.txt",
-        "-Dfml.modFolders\u003dcivilizationsarise%%C:\\Users\\John\\Documents\\ChatGPT\\Civilizations Arise\\bin\\main"
+        "@C:\\Users\\johne\\CivsArise\\build\\moddev\\dataRunVmArgs.txt",
+        "-Dfml.modFolders\u003dcivilizationsarise%%C:\\Users\\johne\\CivsArise\\bin\\main"
       ],
       "cwd": "${workspaceFolder}\\run",
       "env": {},
@@ -56,11 +56,11 @@
       "projectName": "CivsArise",
       "mainClass": "net.neoforged.devlaunch.Main",
       "args": [
-        "@C:\\Users\\John\\Documents\\ChatGPT\\Civilizations Arise\\build\\moddev\\gameTestServerRunProgramArgs.txt"
+        "@C:\\Users\\johne\\CivsArise\\build\\moddev\\gameTestServerRunProgramArgs.txt"
       ],
       "vmArgs": [
-        "@C:\\Users\\John\\Documents\\ChatGPT\\Civilizations Arise\\build\\moddev\\gameTestServerRunVmArgs.txt",
-        "-Dfml.modFolders\u003dcivilizationsarise%%C:\\Users\\John\\Documents\\ChatGPT\\Civilizations Arise\\bin\\main"
+        "@C:\\Users\\johne\\CivsArise\\build\\moddev\\gameTestServerRunVmArgs.txt",
+        "-Dfml.modFolders\u003dcivilizationsarise%%C:\\Users\\johne\\CivsArise\\bin\\main"
       ],
       "cwd": "${workspaceFolder}\\run",
       "env": {},
@@ -78,11 +78,11 @@
       "projectName": "CivsArise",
       "mainClass": "net.neoforged.devlaunch.Main",
       "args": [
-        "@C:\\Users\\John\\Documents\\ChatGPT\\Civilizations Arise\\build\\moddev\\serverRunProgramArgs.txt"
+        "@C:\\Users\\johne\\CivsArise\\build\\moddev\\serverRunProgramArgs.txt"
       ],
       "vmArgs": [
-        "@C:\\Users\\John\\Documents\\ChatGPT\\Civilizations Arise\\build\\moddev\\serverRunVmArgs.txt",
-        "-Dfml.modFolders\u003dcivilizationsarise%%C:\\Users\\John\\Documents\\ChatGPT\\Civilizations Arise\\bin\\main"
+        "@C:\\Users\\johne\\CivsArise\\build\\moddev\\serverRunVmArgs.txt",
+        "-Dfml.modFolders\u003dcivilizationsarise%%C:\\Users\\johne\\CivsArise\\bin\\main"
       ],
       "cwd": "${workspaceFolder}\\run",
       "env": {},

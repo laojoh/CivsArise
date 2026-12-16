@@ -16,6 +16,8 @@ import net.minecraft.world.entity.TamableAnimal;
 import net.minecraft.world.entity.ai.attributes.AttributeSupplier;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.ai.goal.Goal;
+import net.minecraft.world.entity.ai.util.DefaultRandomPos;
+import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.entity.ai.goal.FloatGoal;
 import net.minecraft.world.entity.ai.goal.FollowOwnerGoal;
 import net.minecraft.world.entity.ai.goal.LookAtPlayerGoal;
@@ -47,6 +49,15 @@ public final class BasicNpc extends TamableAnimal {
     private static final String TAG_OPPOSING = "CivsOpposing";
     private static final String TAG_FORMATION_MODE = "CivsFormationMode";
     private static final String TAG_FORMATION_SLOT = "CivsFormationSlot";
+    private static final String TAG_WEAPON_BEFORE_HEALING = "CivsWeaponBeforeHealing";
+    /** Each NPC carries at most this many healing items. */
+    private static final int MAX_HEALING_SUPPLIES = 32;
+    /** At or below this share of max health an NPC in a fight breaks off to heal. */
+    private static final float FLEE_HEALTH_FRACTION = 0.4F;
+    /** A threat within this many blocks counts as "in the fight". */
+    private static final double THREAT_RANGE = 12.0;
+    /** Ticks a fleeing NPC runs before it eats anyway, even if it is still being chased. */
+    private static final int MAX_FLEE_TICKS = 100;
     private int tier = 0;
     private int enchantmentLevel = 0;
     // Kept as a supply count; the NPC renders one real food item while eating each supply.
@@ -57,6 +68,7 @@ public final class BasicNpc extends TamableAnimal {
     private boolean formationMode = false;
     private int formationSlot = 0;
     private boolean healingInProgress = false;
+    private boolean fleeingToHeal = false;
     private ItemStack weaponBeforeHealing = ItemStack.EMPTY;
 
     public BasicNpc(EntityType<? extends TamableAnimal> type, Level level) {
@@ -114,7 +126,7 @@ public final class BasicNpc extends TamableAnimal {
 
         if (isHealingItem(held.getItem()) && held.getCount() > 0) {
             // Giving food stocks the NPC; healing happens later through its visible eat action.
-            int accepted = Math.min(64 - this.healingSupplies, held.getCount());
+            int accepted = Math.min(MAX_HEALING_SUPPLIES - this.healingSupplies, held.getCount());
             if (accepted <= 0) return InteractionResult.PASS;
             this.healingSupplies += accepted;
             held.shrink(accepted);
@@ -156,7 +168,9 @@ public final class BasicNpc extends TamableAnimal {
     }
 
     private boolean isHealingItem(Item item) {
-        return item == healingItem() || (this.tier >= 3 && item == Items.GOLDEN_APPLE);
+        // Tier 0 has no healing item; without this guard an empty hand counted as food.
+        Item healing = healingItem();
+        return (healing != Items.AIR && item == healing) || (this.tier >= 3 && item == Items.GOLDEN_APPLE);
     }
 
     private Item healingItem() {
@@ -196,10 +210,10 @@ public final class BasicNpc extends TamableAnimal {
         Item helmet, chestplate, leggings, boots, sword, axe;
         // Tier upgrades replace the full kit and refill the NPC's internal food supply.
         switch (newTier) {
-            case 1 -> { helmet = Items.LEATHER_HELMET; chestplate = Items.LEATHER_CHESTPLATE; leggings = Items.LEATHER_LEGGINGS; boots = Items.LEATHER_BOOTS; sword = Items.STONE_SWORD; axe = Items.STONE_AXE; this.healingSupplies = 64; }
-            case 2 -> { helmet = Items.IRON_HELMET; chestplate = Items.IRON_CHESTPLATE; leggings = Items.IRON_LEGGINGS; boots = Items.IRON_BOOTS; sword = Items.IRON_SWORD; axe = Items.IRON_AXE; this.healingSupplies = 64; }
-            case 3 -> { helmet = Items.DIAMOND_HELMET; chestplate = Items.DIAMOND_CHESTPLATE; leggings = Items.DIAMOND_LEGGINGS; boots = Items.DIAMOND_BOOTS; sword = Items.DIAMOND_SWORD; axe = Items.DIAMOND_AXE; this.healingSupplies = 64; }
-            default -> { helmet = Items.NETHERITE_HELMET; chestplate = Items.NETHERITE_CHESTPLATE; leggings = Items.NETHERITE_LEGGINGS; boots = Items.NETHERITE_BOOTS; sword = Items.NETHERITE_SWORD; axe = Items.NETHERITE_AXE; this.healingSupplies = 64; }
+            case 1 -> { helmet = Items.LEATHER_HELMET; chestplate = Items.LEATHER_CHESTPLATE; leggings = Items.LEATHER_LEGGINGS; boots = Items.LEATHER_BOOTS; sword = Items.STONE_SWORD; axe = Items.STONE_AXE; this.healingSupplies = MAX_HEALING_SUPPLIES; }
+            case 2 -> { helmet = Items.IRON_HELMET; chestplate = Items.IRON_CHESTPLATE; leggings = Items.IRON_LEGGINGS; boots = Items.IRON_BOOTS; sword = Items.IRON_SWORD; axe = Items.IRON_AXE; this.healingSupplies = MAX_HEALING_SUPPLIES; }
+            case 3 -> { helmet = Items.DIAMOND_HELMET; chestplate = Items.DIAMOND_CHESTPLATE; leggings = Items.DIAMOND_LEGGINGS; boots = Items.DIAMOND_BOOTS; sword = Items.DIAMOND_SWORD; axe = Items.DIAMOND_AXE; this.healingSupplies = MAX_HEALING_SUPPLIES; }
+            default -> { helmet = Items.NETHERITE_HELMET; chestplate = Items.NETHERITE_CHESTPLATE; leggings = Items.NETHERITE_LEGGINGS; boots = Items.NETHERITE_BOOTS; sword = Items.NETHERITE_SWORD; axe = Items.NETHERITE_AXE; this.healingSupplies = MAX_HEALING_SUPPLIES; }
         }
         this.setItemSlot(EquipmentSlot.HEAD, new ItemStack(helmet));
         this.setItemSlot(EquipmentSlot.CHEST, new ItemStack(chestplate));
@@ -234,14 +248,17 @@ public final class BasicNpc extends TamableAnimal {
     public void aiStep() {
         super.aiStep();
         if (!this.level().isClientSide()) {
-            if (this.tickCount % 20 == 0 && this.healingSupplies < 64 && this.tier > 0) {
+            if (this.tickCount % 20 == 0 && this.healingSupplies < MAX_HEALING_SUPPLIES && this.tier > 0) {
                 pickUpHealingSupplies();
             }
             // Sprint and jump are only used while actively pursuing a target, never while holding formation.
             LivingEntity target = this.getTarget();
-            boolean chasing = !this.formationMode && target != null && target.isAlive() && !this.healingInProgress;
-            this.setSprinting(chasing && this.distanceToSqr(target) > 4.0);
+            boolean chasing = !this.formationMode && target != null && target.isAlive()
+                    && !this.healingInProgress && !this.fleeingToHeal;
+            this.setSprinting(this.fleeingToHeal || (chasing && this.distanceToSqr(target) > 4.0));
             if (chasing && this.onGround() && (this.horizontalCollision || target.getY() > this.getY() + 0.8)) {
+                this.getJumpControl().jump();
+            } else if (this.fleeingToHeal && this.onGround() && this.horizontalCollision) {
                 this.getJumpControl().jump();
             }
         }
@@ -271,8 +288,26 @@ public final class BasicNpc extends TamableAnimal {
     }
 
     private boolean canStartHealing() {
-        return this.tier > 0 && this.healingSupplies > 0 && !this.healingInProgress
-                && this.getHealth() < this.getMaxHealth() - 1.0F && !this.isOrderedToSit();
+        if (this.tier <= 0 || this.healingSupplies <= 0 || this.healingInProgress || this.isOrderedToSit()) return false;
+        if (this.getHealth() >= this.getMaxHealth() - 1.0F) return false;
+        // Out of a fight, top up whenever hurt; in a fight, keep swinging until health is low.
+        return nearbyThreat() == null || isLowHealth();
+    }
+
+    private boolean isLowHealth() {
+        return this.getHealth() <= this.getMaxHealth() * FLEE_HEALTH_FRACTION;
+    }
+
+    /** The enemy this NPC is fighting or was just hit by, if it is alive and close. */
+    private LivingEntity nearbyThreat() {
+        LivingEntity threat = this.getTarget();
+        if (threat == null || !threat.isAlive()) {
+            threat = this.getLastHurtByMob();
+            // Forget an attacker that has not hit us for five seconds.
+            if (threat != null && this.tickCount - this.getLastHurtByMobTimestamp() > 100) threat = null;
+        }
+        if (threat == null || !threat.isAlive()) return null;
+        return this.distanceToSqr(threat) < THREAT_RANGE * THREAT_RANGE ? threat : null;
     }
 
     private void beginHealing() {
@@ -330,11 +365,58 @@ public final class BasicNpc extends TamableAnimal {
             this.npc = npc;
             this.setFlags(EnumSet.of(Flag.MOVE, Flag.LOOK, Flag.JUMP));
         }
+        private int fleeTicks;
+
         @Override public boolean canUse() { return this.npc.canStartHealing(); }
-        @Override public boolean canContinueToUse() { return this.npc.healingInProgress; }
-        @Override public void start() { this.npc.beginHealing(); }
-        @Override public void tick() { this.npc.tickHealing(); }
-        @Override public void stop() { this.npc.cancelHealing(); }
+        @Override public boolean canContinueToUse() { return this.npc.fleeingToHeal || this.npc.healingInProgress; }
+        @Override public boolean requiresUpdateEveryTick() { return true; }
+
+        @Override public void start() {
+            this.fleeTicks = 0;
+            // With an enemy close by, run first and eat once safe; otherwise eat on the spot.
+            if (this.npc.nearbyThreat() != null && runAway()) {
+                this.npc.fleeingToHeal = true;
+            } else {
+                startEating();
+            }
+        }
+
+        @Override public void tick() {
+            if (!this.npc.fleeingToHeal) {
+                this.npc.tickHealing();
+                return;
+            }
+            this.fleeTicks++;
+            LivingEntity threat = this.npc.nearbyThreat();
+            if (threat == null || this.fleeTicks >= MAX_FLEE_TICKS) {
+                // Safe, or cornered for too long: stop and eat.
+                startEating();
+            } else if (this.npc.getNavigation().isDone() && !runAway()) {
+                startEating();
+            }
+        }
+
+        @Override public void stop() {
+            this.npc.fleeingToHeal = false;
+            this.npc.getNavigation().stop();
+            this.npc.cancelHealing();
+        }
+
+        private void startEating() {
+            this.npc.fleeingToHeal = false;
+            this.npc.getNavigation().stop();
+            this.npc.beginHealing();
+        }
+
+        /** Paths to a random spot away from the threat; false if there is none. */
+        private boolean runAway() {
+            LivingEntity threat = this.npc.nearbyThreat();
+            if (threat == null) return false;
+            Vec3 away = DefaultRandomPos.getPosAway(this.npc, 16, 7, threat.position());
+            // Reject spots that do not actually put more distance between the NPC and the threat.
+            if (away == null || threat.distanceToSqr(away) < threat.distanceToSqr(this.npc)) return false;
+            return this.npc.getNavigation().moveTo(away.x, away.y, away.z, 1.3);
+        }
     }
 
     private static final class FormationGoal extends Goal {
@@ -343,14 +425,27 @@ public final class BasicNpc extends TamableAnimal {
             this.npc = npc;
             this.setFlags(EnumSet.of(Flag.MOVE));
         }
+        private int timeToRepath;
+
         private LivingEntity owner() { return this.npc.getOwner(); }
         // This goal stays active even at the destination to keep random strolling from restarting.
         @Override public boolean canUse() { return this.npc.formationMode; }
         @Override public boolean canContinueToUse() { return this.npc.formationMode; }
+        // Without this, vanilla ticks the goal only on every other tick (which ones depends on the
+        // entity id), so the old "tickCount % 10" re-path check never fired for odd-id NPCs.
+        @Override public boolean requiresUpdateEveryTick() { return true; }
+        @Override public void start() { this.timeToRepath = 0; }
         @Override public void tick() {
             LivingEntity owner = this.owner();
-            if (owner == null || this.npc.isOrderedToSit()) {
+            if (owner == null || this.npc.unableToMoveToOwner()) {
                 this.npc.getNavigation().stop();
+                return;
+            }
+            // Pathfinding only reaches about FOLLOW_RANGE blocks, so a straggler that falls
+            // far behind would never path back; teleport it near the owner like vanilla pets.
+            if (this.npc.shouldTryTeleportToOwner()) {
+                this.npc.tryToTeleportToOwner();
+                this.timeToRepath = 0;
                 return;
             }
             double targetX = this.npc.formationTargetX(owner);
@@ -359,8 +454,14 @@ public final class BasicNpc extends TamableAnimal {
             double dz = this.npc.getZ() - targetZ;
             if (dx * dx + dz * dz <= 2.25) {
                 this.npc.getNavigation().stop();
-            } else if (this.npc.tickCount % 10 == 0) {
-                this.npc.getNavigation().moveTo(targetX, owner.getY(), targetZ, 1.1);
+                this.npc.getLookControl().setLookAt(owner, 10.0F, this.npc.getMaxHeadXRot());
+            } else if (--this.timeToRepath <= 0) {
+                this.timeToRepath = this.adjustedTickDelay(10);
+                // If the slot itself is unreachable (inside a wall, over a drop), head for the
+                // owner instead so the NPC still keeps up.
+                if (!this.npc.getNavigation().moveTo(targetX, owner.getY(), targetZ, 1.1)) {
+                    this.npc.getNavigation().moveTo(owner, 1.1);
+                }
             }
         }
         @Override public void stop() { this.npc.getNavigation().stop(); }
@@ -372,12 +473,12 @@ public final class BasicNpc extends TamableAnimal {
         for (ItemEntity dropped : this.level().getEntitiesOfClass(ItemEntity.class, this.getBoundingBox().inflate(1.25))) {
             ItemStack stack = dropped.getItem();
             if (!stack.is(wanted)) continue;
-            int amount = Math.min(64 - this.healingSupplies, stack.getCount());
+            int amount = Math.min(MAX_HEALING_SUPPLIES - this.healingSupplies, stack.getCount());
             this.healingSupplies += amount;
             stack.shrink(amount);
             if (stack.isEmpty()) dropped.discard();
             else dropped.setItem(stack);
-            if (this.healingSupplies >= 64) return;
+            if (this.healingSupplies >= MAX_HEALING_SUPPLIES) return;
         }
     }
 
@@ -410,6 +511,10 @@ public final class BasicNpc extends TamableAnimal {
         tag.putBoolean(TAG_OPPOSING, this.opposing);
         tag.putBoolean(TAG_FORMATION_MODE, this.formationMode);
         tag.putInt(TAG_FORMATION_SLOT, this.formationSlot);
+        // Mid-meal the main hand holds food, so save the real weapon or it is lost on reload.
+        if (this.healingInProgress && !this.weaponBeforeHealing.isEmpty()) {
+            tag.put(TAG_WEAPON_BEFORE_HEALING, this.weaponBeforeHealing.save(this.registryAccess()));
+        }
     }
 
     @Override
@@ -422,5 +527,10 @@ public final class BasicNpc extends TamableAnimal {
         this.opposing = tag.getBoolean(TAG_OPPOSING);
         this.formationMode = tag.getBoolean(TAG_FORMATION_MODE);
         this.formationSlot = Math.max(0, tag.getInt(TAG_FORMATION_SLOT));
+        if (tag.contains(TAG_WEAPON_BEFORE_HEALING)) {
+            // The meal does not resume after a reload, so hand the weapon straight back.
+            this.setItemSlot(EquipmentSlot.MAINHAND, ItemStack.parseOptional(this.registryAccess(),
+                    tag.getCompound(TAG_WEAPON_BEFORE_HEALING)));
+        }
     }
 }
