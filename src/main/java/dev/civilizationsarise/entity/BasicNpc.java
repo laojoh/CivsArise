@@ -1,6 +1,13 @@
 package dev.civilizationsarise.entity;
 
 import net.minecraft.core.Holder;
+import net.minecraft.core.particles.ParticleTypes;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.util.Mth;
+import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.ai.attributes.AttributeInstance;
+import net.minecraft.world.entity.ai.attributes.AttributeModifier;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.level.ServerLevel;
@@ -19,7 +26,6 @@ import net.minecraft.world.entity.ai.goal.Goal;
 import net.minecraft.world.entity.ai.goal.FloatGoal;
 import net.minecraft.world.entity.ai.goal.FollowOwnerGoal;
 import net.minecraft.world.entity.ai.goal.LookAtPlayerGoal;
-import net.minecraft.world.entity.ai.goal.MeleeAttackGoal;
 import net.minecraft.world.entity.ai.goal.RangedBowAttackGoal;
 import net.minecraft.world.entity.ai.goal.RandomLookAroundGoal;
 import net.minecraft.world.entity.ai.goal.SitWhenOrderedToGoal;
@@ -27,7 +33,6 @@ import net.minecraft.world.entity.ai.goal.WaterAvoidingRandomStrollGoal;
 import net.minecraft.world.entity.ai.goal.target.HurtByTargetGoal;
 import net.minecraft.world.entity.ai.goal.target.OwnerHurtByTargetGoal;
 import net.minecraft.world.entity.ai.goal.target.OwnerHurtTargetGoal;
-import net.minecraft.world.entity.ai.goal.target.NearestAttackableTargetGoal;
 import net.minecraft.world.entity.monster.RangedAttackMob;
 import net.minecraft.world.entity.projectile.Arrow;
 import net.minecraft.world.entity.player.Player;
@@ -64,6 +69,15 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
     private int formationSlot = 0;
     private boolean healingInProgress = false;
     private ItemStack weaponBeforeHealing = ItemStack.EMPTY;
+    // Combat state: ticks until a disabled shield can be raised again, and a short-lived "let it go"
+    // marker so a target dropped for being out of reach is not picked straight back up.
+    private static final ResourceLocation CRIT_MODIFIER =
+            ResourceLocation.fromNamespaceAndPath("civilizationsarise", "critical_hit");
+    private int shieldCooldown = 0;
+    private LivingEntity disengagedFrom;
+    private int disengageUntil;
+    private int lastAlertTick = -100;
+    private float healingStrafeSide = 1.0F;
 
     public BasicNpc(EntityType<? extends TamableAnimal> type, Level level) {
         super(type, level);
@@ -74,6 +88,8 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
                 .add(Attributes.MAX_HEALTH, 24.0)
                 .add(Attributes.MOVEMENT_SPEED, 0.30)
                 .add(Attributes.ATTACK_DAMAGE, 4.0)
+                // Players' base attack speed, so weapon modifiers give the real sword/axe cooldowns.
+                .add(Attributes.ATTACK_SPEED, 4.0)
                 .add(Attributes.FOLLOW_RANGE, 48.0);
     }
 
@@ -83,10 +99,8 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
         this.goalSelector.addGoal(1, new HealingGoal(this));
         this.goalSelector.addGoal(2, new SitWhenOrderedToGoal(this));
         // Following and fighting are paused in formation mode so those goals cannot pull NPCs off-slot.
-        this.goalSelector.addGoal(3, new MeleeAttackGoal(this, 1.15, true) {
-            @Override public boolean canUse() { return !wallGuard && super.canUse(); }
-            @Override public boolean canContinueToUse() { return !wallGuard && super.canContinueToUse(); }
-        });
+        // Player-style melee: crits, shields, strafing and weapon cooldowns (see SoldierCombatGoal).
+        this.goalSelector.addGoal(3, new SoldierCombatGoal(this));
         // Wall guards use the same target selection and faction rules, but attack with bows.
         this.goalSelector.addGoal(3, new RangedBowAttackGoal<>(this, 1.0, 35, 48.0F) {
             @Override public boolean canUse() { return wallGuard && super.canUse(); }
@@ -104,16 +118,11 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
         this.goalSelector.addGoal(7, new LookAtPlayerGoal(this, Player.class, 8.0F));
         this.goalSelector.addGoal(8, new RandomLookAroundGoal(this));
 
-        this.targetSelector.addGoal(0, new NearestAttackableTargetGoal<>(this, BasicNpc.class, 10, true, false,
-                // Both sides ignore allies and automatically target the opposing NPC faction.
-                target -> target instanceof BasicNpc other
-                        && (other.opposing != this.opposing || (this.wallGuard && other.isTame()))));
-        this.targetSelector.addGoal(1, new NearestAttackableTargetGoal<>(this, Player.class, 10, true, false,
-                target -> (this.opposing || this.wallGuard) && target instanceof Player player
-                        && !player.isCreative() && !player.isSpectator() && !this.isOwnedBy(player)));
-        this.targetSelector.addGoal(2, new OwnerHurtByTargetGoal(this));
-        this.targetSelector.addGoal(3, new OwnerHurtTargetGoal(this));
-        this.targetSelector.addGoal(4, new HurtByTargetGoal(this));
+        // Defending the owner and fighting back come first; otherwise pick targets as a squad.
+        this.targetSelector.addGoal(0, new OwnerHurtByTargetGoal(this));
+        this.targetSelector.addGoal(1, new OwnerHurtTargetGoal(this));
+        this.targetSelector.addGoal(2, new HurtByTargetGoal(this));
+        this.targetSelector.addGoal(3, new SoldierTargetGoal(this));
     }
 
     @Override
@@ -285,17 +294,52 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
             if (this.tickCount % 20 == 0 && this.healingSupplies < 64 && this.tier > 0) {
                 pickUpHealingSupplies();
             }
-            // Sprint and jump are only used while actively pursuing a target, never while holding formation.
+            if (this.shieldCooldown > 0) this.shieldCooldown--;
+            // The combat goal handles sprinting and crit jumps; this only hops over obstacles mid-fight.
             LivingEntity target = this.getTarget();
-            boolean chasing = !this.formationMode && target != null && target.isAlive() && !this.healingInProgress;
-            this.setSprinting(chasing && this.distanceToSqr(target) > 4.0);
-            if (chasing && this.onGround() && (this.horizontalCollision || target.getY() > this.getY() + 0.8)) {
+            boolean fighting = target != null && target.isAlive() && !this.healingInProgress && !this.isOrderedToSit();
+            if (!fighting && this.isSprinting()) this.setSprinting(false);
+            if (fighting && this.onGround() && this.horizontalCollision) {
                 this.getJumpControl().jump();
             }
         }
     }
 
     public boolean isOpposing() { return this.opposing; }
+
+    boolean isWallGuard() { return this.wallGuard; }
+
+    boolean isInFormation() { return this.formationMode; }
+
+    boolean usesMelee() { return !this.wallGuard; }
+
+    /** 0..1 fighting skill from equipment tier: better-equipped soldiers crit, block and strafe more. */
+    float combatSkill() {
+        return switch (this.tier) {
+            case 1 -> 0.25F;
+            case 2 -> 0.5F;
+            case 3 -> 0.75F;
+            case 4 -> 1.0F;
+            default -> 0.1F;
+        };
+    }
+
+    boolean canBlock() {
+        return this.shieldCooldown <= 0 && !this.healingInProgress && this.getOffhandItem().is(Items.SHIELD);
+    }
+
+    /** Same side: matching faction, except wall guards and tamed (player-owned) NPCs are always enemies. */
+    boolean isAllyOf(BasicNpc other) {
+        if (other.opposing != this.opposing) return false;
+        return !(this.wallGuard && other.isTame()) && !(other.wallGuard && this.isTame());
+    }
+
+    /** Drops a target for a few seconds, so target goals do not immediately re-acquire it. */
+    void disengage(LivingEntity target) {
+        this.disengagedFrom = target;
+        this.disengageUntil = this.tickCount + 60;
+        this.setTarget(null);
+    }
 
     public void setOpposing(boolean opposing) {
         this.opposing = opposing;
@@ -324,8 +368,22 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
     }
 
     private boolean canStartHealing() {
-        return this.tier > 0 && this.healingSupplies > 0 && !this.healingInProgress
-                && this.getHealth() < this.getMaxHealth() - 1.0F && !this.isOrderedToSit();
+        if (this.tier <= 0 || this.healingSupplies <= 0 || this.healingInProgress || this.isOrderedToSit()) return false;
+        // Out of combat, top up any missing health. In a fight, keep swinging until below half health.
+        LivingEntity target = this.getTarget();
+        boolean inCombat = target != null && target.isAlive() && this.distanceToSqr(target) < 256.0;
+        float threshold = inCombat ? this.getMaxHealth() * 0.5F : this.getMaxHealth() - 1.0F;
+        return this.getHealth() < threshold;
+    }
+
+    /** While eating mid-fight, back-pedal away from the enemy and drift sideways, like a player would. */
+    private void backPedalWhileEating() {
+        LivingEntity target = this.getTarget();
+        if (target == null || !target.isAlive() || this.distanceToSqr(target) > 144.0) return;
+        this.getLookControl().setLookAt(target, 30.0F, 30.0F);
+        this.lookAt(target, 30.0F, 30.0F);
+        if (this.horizontalCollision) this.healingStrafeSide = -this.healingStrafeSide;
+        this.getMoveControl().strafe(-0.7F, 0.35F * this.healingStrafeSide);
     }
 
     private void beginHealing() {
@@ -385,8 +443,12 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
         }
         @Override public boolean canUse() { return this.npc.canStartHealing(); }
         @Override public boolean canContinueToUse() { return this.npc.healingInProgress; }
+        @Override public boolean requiresUpdateEveryTick() { return true; }
         @Override public void start() { this.npc.beginHealing(); }
-        @Override public void tick() { this.npc.tickHealing(); }
+        @Override public void tick() {
+            this.npc.backPedalWhileEating();
+            this.npc.tickHealing();
+        }
         @Override public void stop() { this.npc.cancelHealing(); }
     }
 
@@ -452,10 +514,72 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
         return false;
     }
 
+    /** Melee hit with player rules: falling hits crit for +50%, sprinting hits knock back further. */
+    @Override
+    public boolean doHurtTarget(Entity target) {
+        boolean critical = this.fallDistance > 0.0F && !this.onGround() && !this.onClimbable()
+                && !this.isInWater() && !this.isPassenger();
+        boolean sprintHit = this.isSprinting();
+        AttributeInstance damage = this.getAttribute(Attributes.ATTACK_DAMAGE);
+        if (critical && damage != null) {
+            damage.addOrUpdateTransientModifier(new AttributeModifier(CRIT_MODIFIER, 0.5,
+                    AttributeModifier.Operation.ADD_MULTIPLIED_TOTAL));
+        }
+        boolean hit;
+        try {
+            hit = super.doHurtTarget(target);
+        } finally {
+            if (damage != null) damage.removeModifier(CRIT_MODIFIER);
+        }
+        if (!hit) return false;
+
+        if (critical && this.level() instanceof ServerLevel serverLevel) {
+            serverLevel.sendParticles(ParticleTypes.CRIT, target.getX(), target.getY(0.5), target.getZ(),
+                    12, 0.3, 0.3, 0.3, 0.2);
+            this.playSound(SoundEvents.PLAYER_ATTACK_CRIT, 1.0F, 1.0F);
+        } else {
+            this.playSound(sprintHit ? SoundEvents.PLAYER_ATTACK_KNOCKBACK : SoundEvents.PLAYER_ATTACK_STRONG, 1.0F, 1.0F);
+        }
+        if (sprintHit && target instanceof LivingEntity living) {
+            float yaw = this.getYRot() * Mth.DEG_TO_RAD;
+            living.knockback(0.5, Mth.sin(yaw), -Mth.cos(yaw));
+            this.setDeltaMovement(this.getDeltaMovement().multiply(0.6, 1.0, 0.6));
+            // A sprint hit ends the sprint, which is what makes the next "w-tap" hit count again.
+            this.setSprinting(false);
+        }
+        return true;
+    }
+
+    /** Axe hits on a raised shield knock it down for 5 seconds, just like against players. */
+    @Override
+    protected void blockUsingShield(LivingEntity attacker) {
+        super.blockUsingShield(attacker);
+        if (attacker.canDisableShield()) {
+            this.shieldCooldown = 100;
+            if (this.isUsingItem() && this.getUseItem().is(Items.SHIELD)) this.stopUsingItem();
+            this.playSound(SoundEvents.SHIELD_BREAK, 0.8F, 0.8F + this.random.nextFloat() * 0.4F);
+        }
+    }
+
+    /** When hit, nearby idle allies join in against the attacker instead of watching. */
+    @Override
+    public boolean hurt(DamageSource source, float amount) {
+        boolean hurt = super.hurt(source, amount);
+        if (hurt && !this.level().isClientSide() && source.getEntity() instanceof LivingEntity attacker
+                && attacker != this && this.tickCount - this.lastAlertTick > 20) {
+            this.lastAlertTick = this.tickCount;
+            for (BasicNpc ally : this.level().getEntitiesOfClass(BasicNpc.class, this.getBoundingBox().inflate(12.0, 4.0, 12.0),
+                    other -> other != this && this.isAllyOf(other) && other.getTarget() == null && !other.isOrderedToSit())) {
+                if (ally.canAttack(attacker)) ally.setTarget(attacker);
+            }
+        }
+        return hurt;
+    }
+
     @Override
     public boolean canAttack(LivingEntity target) {
-        if (target instanceof BasicNpc other && this.opposing == other.opposing
-                && !(this.wallGuard && other.isTame())) return false;
+        if (target == this.disengagedFrom && this.tickCount < this.disengageUntil) return false;
+        if (target instanceof BasicNpc other && this.isAllyOf(other)) return false;
         if (target instanceof Player player) {
             if (player.isCreative() || player.isSpectator() || this.isOwnedBy(player)) return false;
             // Hostile NPCs and wall guards attack on sight; peaceful allies only retaliate when hit.
