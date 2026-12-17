@@ -163,7 +163,6 @@ final class SoldierCombatGoal extends Goal {
             this.strafeSide = -this.strafeSide;
         }
 
-        float skill = this.npc.combatSkill();
         float forward;
         if (this.backOffTicks > 0) {
             this.backOffTicks--;
@@ -180,7 +179,8 @@ final class SoldierCombatGoal extends Goal {
         if (blocking) raiseShield(); else lowerShield();
         // Strafe inputs are fractions of walking speed; a raised shield slows to 20% like a player's.
         float slow = blocking ? BasicNpc.USING_ITEM_SLOWDOWN : 1.0F;
-        float sideways = this.strafeSide * (0.4F + 0.6F * skill) * slow;
+        // Full sideways input, like a player holding A or D: exactly walking speed (4.3 blocks/s).
+        float sideways = this.strafeSide * slow;
         this.npc.getMoveControl().strafe(forward * slow, sideways);
     }
 

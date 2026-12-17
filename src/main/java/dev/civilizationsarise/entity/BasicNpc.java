@@ -120,6 +120,18 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
             super.strafe(forward, sideways);
             this.speedModifier = this.mob.getAttributeValue(Attributes.MOVEMENT_SPEED);
         }
+
+        /**
+         * Vanilla never clears the sideways input a strafe leaves behind; it only fades by 2% a tick. When the
+         * NPC then sprints toward a target, that leftover input is multiplied by its full sprint speed and it
+         * slides sideways several times faster than a player can move. Clear it whenever it is not strafing.
+         */
+        @Override
+        public void tick() {
+            boolean strafing = this.operation == Operation.STRAFE;
+            super.tick();
+            if (!strafing) this.mob.setXxa(0.0F);
+        }
     }
 
     public static AttributeSupplier.Builder createAttributes() {
