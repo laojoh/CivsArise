@@ -105,7 +105,8 @@ public final class KingdomLayout {
 
     /** Plans one layout, or returns null when this random footprint cannot fit every part. */
     public static Layout plan(Spec spec, int population, Random random) {
-        boolean[][] footprint = footprint(spec, population, random);
+        Style style = Style.roll(random);
+        boolean[][] footprint = footprint(spec, population, style, random);
         boolean[][] interior = erode(footprint);
 
         List<Gate> gates = new ArrayList<>();
@@ -115,22 +116,25 @@ public final class KingdomLayout {
             gates.add(gate);
         }
 
-        Cell hub = findHub(interior);
+        Cell hub = findHub(interior, style.hubJitter, random);
         if (hub == null) return null;
-        Set<Cell> roads = new LinkedHashSet<>();
+        Set<Cell> roads = new LinkedHashSet<>(plaza(interior, hub, style.plazaRadius));
+        roads.add(hub);
+        Collections.shuffle(gates, random);
         for (Gate gate : gates) {
-            List<Cell> path = findPath(interior, gate.inside, hub, Set.of(), random);
-            if (path == null) return null;
             roads.add(gate.cell);
+            List<Cell> path = connect(interior, roads, gate.inside, gate.cell, hub, Set.of(), style.windingChance, random);
+            if (path == null) return null;
             roads.addAll(path);
         }
 
         Placement castle = placeCastle(spec, interior, roads, hub, random);
         if (castle == null) return null;
         Set<Cell> castleCells = cells(castle);
-        List<Cell> branch = findPath(interior, hub, doorCell(castle, spec.castleDoorSide), castleCells, random);
+        List<Cell> branch = connect(interior, roads, doorCell(castle, spec.castleDoorSide), null, hub, castleCells, 0, random);
         if (branch == null) return null;
         roads.addAll(branch);
+        addSideStreets(interior, roads, castleCells, style.sideStreets, random);
 
         List<Cell> roadList = List.copyOf(roads);
         boolean[][] taken = new boolean[GRID][GRID];
@@ -138,7 +142,7 @@ public final class KingdomLayout {
         for (Cell cell : castleCells) taken[cell.z][cell.x] = true;
         List<Placement> houses = placeHouses(spec, population, interior, taken, roadList, random);
         for (Placement house : houses) mark(taken, house);
-        List<Filler> fillers = placeFillers(spec, interior, taken, random);
+        List<Filler> fillers = placeFillers(spec, interior, taken, style, random);
 
         List<WallPiece> walls = new ArrayList<>();
         List<Corner> corners = new ArrayList<>();
@@ -146,16 +150,46 @@ public final class KingdomLayout {
         return new Layout(GRID, footprint, interior, gates, walls, corners, roadList, hub, castle, houses, fillers);
     }
 
+    // ---- Per-kingdom style -------------------------------------------------------------------
+
+    /**
+     * Rolled once per kingdom so no two share a character: the outline's proportions and
+     * roundness, where the hub sits, whether there is a paved square, how much the gate roads
+     * wander, how many side streets branch off, and how leafy or gardened the lots are.
+     */
+    private record Style(double aspect, double curve, double wobble, int wobbleA, int wobbleB,
+                         int hubJitter, int plazaRadius, double windingChance, int sideStreets,
+                         double treeFactor, int gardenOdds) {
+        static Style roll(Random r) {
+            return new Style(
+                    Math.exp((r.nextDouble() * 2 - 1) * Math.log(1.25)), // width:depth 0.8 to 1.25
+                    2.4 + r.nextDouble() * 1.8,                          // 2.4 round to 4.2 squarish
+                    0.02 + r.nextDouble() * 0.05,                        // how much the edge wobbles
+                    2 + r.nextInt(3), 4 + r.nextInt(3),                   // wobble frequencies
+                    r.nextInt(6),                                         // hub up to 5 tiles off centre
+                    r.nextInt(2) == 0 ? 0 : 1 + r.nextInt(2),             // no square, 3x3 or 5x5
+                    r.nextDouble() * 0.75,                                // chance a gate road wanders
+                    r.nextInt(7),                                         // 0 to 6 side streets
+                    0.6 + r.nextDouble() * 0.9,                           // 0.6x to 1.5x the trees
+                    3 + r.nextInt(5));                                    // 1 in 3 to 1 in 7 lots try a garden
+        }
+    }
+
     // ---- Footprint ---------------------------------------------------------------------------
 
-    private static boolean[][] footprint(Spec spec, int population, Random random) {
+    private static boolean[][] footprint(Spec spec, int population, Style style, Random random) {
         int coarseGrid = GRID / COARSE;
         double share = (population - spec.minPopulation) / (double) Math.max(1, spec.maxPopulation - spec.minPopulation);
         int growth = (int) Math.round(Math.max(0.0, Math.min(1.0, share)) * COARSE_GROWTH);
         // Leave two coarse cells clear on every side for the wall overhang and terrain levelling.
         int maxSize = coarseGrid - 4;
-        int width = Math.min(maxSize, BASE_COARSE_SIZE + growth + random.nextInt(3) - 1);
-        int height = Math.min(maxSize, BASE_COARSE_SIZE + growth + random.nextInt(3) - 1);
+        // Stretch one way or the other while keeping about the same area, so the town still fits.
+        double size = BASE_COARSE_SIZE + growth + random.nextInt(3) - 1;
+        double stretch = Math.sqrt(style.aspect);
+        // Rounder outlines lose their corners; grow them a little to keep roughly the same area.
+        double roundness = Math.sqrt(0.88 / superellipseArea(style.curve));
+        int width = Math.min(maxSize, (int) Math.round(size * stretch * roundness));
+        int height = Math.min(maxSize, (int) Math.round(size / stretch * roundness));
         int left = (coarseGrid - width) / 2;
         int top = (coarseGrid - height) / 2;
         double centerX = left + (width - 1) / 2.0;
@@ -163,7 +197,7 @@ public final class KingdomLayout {
         double radiusX = (width - 1) / 2.0;
         double radiusZ = (height - 1) / 2.0;
         // A superellipse: a rounded square whose edge wobbles gently so no two kingdoms match.
-        double curve = 3.0 + random.nextDouble() * 0.4;
+        double curve = style.curve;
         double phase = random.nextDouble() * Math.PI * 2.0;
 
         boolean[][] mask = new boolean[GRID][GRID];
@@ -173,7 +207,8 @@ public final class KingdomLayout {
                 double nz = (cz - centerZ) / radiusZ;
                 double angle = Math.atan2(nz, nx);
                 double rounded = Math.pow(Math.pow(Math.abs(nx), curve) + Math.pow(Math.abs(nz), curve), 1.0 / curve);
-                double variation = 1.0 + 0.035 * Math.sin(angle * 3 + phase) + 0.025 * Math.sin(angle * 5 - phase);
+                double variation = 1.0 + style.wobble * Math.sin(angle * style.wobbleA + phase)
+                        + style.wobble * 0.7 * Math.sin(angle * style.wobbleB - phase);
                 if (rounded > variation) continue;
                 for (int dz = 0; dz < COARSE; dz++) for (int dx = 0; dx < COARSE; dx++) {
                     mask[cz * COARSE + dz][cx * COARSE + dx] = true;
@@ -181,6 +216,16 @@ public final class KingdomLayout {
             }
         }
         return mask;
+    }
+
+    /** Share of its bounding square a superellipse |x|^n + |z|^n <= 1 covers (0.785 at n = 2, 1 as n grows). */
+    private static double superellipseArea(double n) {
+        int steps = 200, inside = 0;
+        for (int i = 0; i < steps; i++) for (int j = 0; j < steps; j++) {
+            double x = (i + 0.5) / steps, z = (j + 0.5) / steps;
+            if (Math.pow(x, n) + Math.pow(z, n) <= 1) inside++;
+        }
+        return inside / (double) (steps * steps);
     }
 
     /** Tiles whose eight neighbours are all in the footprint; every other footprint tile is wall. */
@@ -213,17 +258,18 @@ public final class KingdomLayout {
             candidates.add(new Gate(new Cell(x, z), new Cell(insideX, insideZ), side));
         }
         if (candidates.isEmpty()) return null;
-        // Like the prototype: sort by distance from the middle of the side, pick among the closest three.
+        // Like the prototype, prefer the middle of the side, but pick anywhere in the central half
+        // of the candidates so gates are not always dead centre.
         double center = GRID / 2.0;
         boolean alongX = side == NORTH || side == SOUTH;
         candidates.sort((a, b) -> Double.compare(
                 Math.abs((alongX ? a.cell.x : a.cell.z) + 0.5 - center),
                 Math.abs((alongX ? b.cell.x : b.cell.z) + 0.5 - center)));
-        return candidates.get(random.nextInt(Math.min(3, candidates.size())));
+        return candidates.get(random.nextInt(Math.max(1, Math.min(candidates.size(), candidates.size() / 2))));
     }
 
-    /** The interior tile nearest the interior's centre of mass. */
-    private static Cell findHub(boolean[][] interior) {
+    /** A random interior tile within jitter tiles of the one nearest the interior's centre of mass. */
+    private static Cell findHub(boolean[][] interior, int jitter, Random random) {
         long sumX = 0, sumZ = 0, count = 0;
         for (int z = 0; z < GRID; z++) for (int x = 0; x < GRID; x++) {
             if (interior[z][x]) { sumX += x; sumZ += z; count++; }
@@ -236,7 +282,166 @@ public final class KingdomLayout {
             int distance = Math.abs(x - centerX) + Math.abs(z - centerZ);
             if (interior[z][x] && distance < bestDistance) { best = new Cell(x, z); bestDistance = distance; }
         }
-        return best;
+        if (best == null || jitter == 0) return best;
+        List<Cell> near = new ArrayList<>();
+        for (int z = best.z - jitter; z <= best.z + jitter; z++) for (int x = best.x - jitter; x <= best.x + jitter; x++) {
+            // Stay a few tiles off the wall so every gate road and a plaza still fit around it.
+            if (Math.abs(x - best.x) + Math.abs(z - best.z) <= jitter && clearAround(interior, x, z, 3)) near.add(new Cell(x, z));
+        }
+        return near.isEmpty() ? best : near.get(random.nextInt(near.size()));
+    }
+
+    private static boolean clearAround(boolean[][] interior, int x, int z, int radius) {
+        for (int dz = -radius; dz <= radius; dz++) for (int dx = -radius; dx <= radius; dx++) {
+            if (!at(interior, x + dx, z + dz)) return false;
+        }
+        return true;
+    }
+
+    /** A paved square of side 2 * radius + 1 around the hub (nothing when radius is 0). */
+    private static List<Cell> plaza(boolean[][] interior, Cell hub, int radius) {
+        List<Cell> cells = new ArrayList<>();
+        for (int z = hub.z - radius; z <= hub.z + radius; z++) for (int x = hub.x - radius; x <= hub.x + radius; x++) {
+            if (at(interior, x, z)) cells.add(new Cell(x, z));
+        }
+        return cells;
+    }
+
+    /**
+     * A new road from start to the existing road network, ending where it first meets a road.
+     * It heads for the hub with a single bend, or sometimes jogs through a random point first
+     * for a dog-legged street. A route is only taken if it never runs right alongside another
+     * road, which would merge into a double-wide street; otherwise a search finds one that
+     * meets the network head-on. {@code from} is the tile the road leaves (a gate), or null.
+     * Returns null if no such route exists.
+     */
+    private static List<Cell> connect(boolean[][] interior, Set<Cell> roads, Cell start, Cell from, Cell hub,
+                                      Set<Cell> blocked, double windingChance, Random random) {
+        if (roads.contains(start)) return List.of();
+        List<List<Cell>> options = new ArrayList<>();
+        if (random.nextDouble() < windingChance) {
+            int minX = Math.min(start.x, hub.x), maxX = Math.max(start.x, hub.x);
+            int minZ = Math.min(start.z, hub.z), maxZ = Math.max(start.z, hub.z);
+            for (int i = 0; i < 4; i++) {
+                Cell via = new Cell(minX + random.nextInt(maxX - minX + 1), minZ + random.nextInt(maxZ - minZ + 1));
+                if (!at(interior, via.x, via.z) || blocked.contains(via) || via.equals(start)) continue;
+                List<Cell> first = oneBendPath(interior, start, via, blocked, random.nextBoolean());
+                List<Cell> second = oneBendPath(interior, via, hub, blocked, random.nextBoolean());
+                if (first == null || second == null) continue;
+                List<Cell> path = new ArrayList<>(first);
+                path.addAll(second.subList(1, second.size()));
+                options.add(path);
+            }
+        }
+        boolean xFirst = random.nextBoolean();
+        for (boolean axis : new boolean[]{xFirst, !xFirst}) {
+            List<Cell> path = oneBendPath(interior, start, hub, blocked, axis);
+            if (path != null) options.add(path);
+        }
+        for (List<Cell> option : options) {
+            List<Cell> joined = untilJoin(option, roads, from);
+            if (joined != null) return joined;
+        }
+        return searchJoin(interior, roads, start, from, blocked, random);
+    }
+
+    /**
+     * Cuts the path where it reaches an existing road. Returns null if, before then, it touches
+     * a road from the side or doubles back alongside itself.
+     */
+    private static List<Cell> untilJoin(List<Cell> path, Set<Cell> roads, Cell from) {
+        List<Cell> kept = new ArrayList<>();
+        Set<Cell> own = new HashSet<>();
+        for (int i = 0; i < path.size(); i++) {
+            Cell cell = path.get(i);
+            if (roads.contains(cell)) return kept;
+            if (!own.add(cell)) return null;
+            Cell previous = i == 0 ? from : path.get(i - 1);
+            Cell next = i + 1 < path.size() ? path.get(i + 1) : null;
+            for (int side = 0; side < 4; side++) {
+                int[] d = step(side);
+                Cell neighbour = new Cell(cell.x + d[0], cell.z + d[1]);
+                if (neighbour.equals(previous) || neighbour.equals(next)) continue;
+                if (roads.contains(neighbour) || own.contains(neighbour)) return null;
+            }
+            kept.add(cell);
+        }
+        return null;
+    }
+
+    /** Breadth-first search to any road, never passing beside one except to step straight onto it. */
+    private static List<Cell> searchJoin(boolean[][] interior, Set<Cell> roads, Cell start, Cell from,
+                                         Set<Cell> blocked, Random random) {
+        Map<Cell, Cell> previous = new HashMap<>();
+        previous.put(start, from);
+        List<Cell> queue = new ArrayList<>(List.of(start));
+        for (int i = 0; i < queue.size(); i++) {
+            Cell current = queue.get(i);
+            List<Integer> sides = new ArrayList<>(List.of(0, 1, 2, 3));
+            Collections.shuffle(sides, random);
+            for (int side : sides) {
+                int[] d = step(side);
+                Cell next = new Cell(current.x + d[0], current.z + d[1]);
+                // Never "join" the tile we came from, such as the gate this road starts at.
+                if (next.equals(previous.get(current))) continue;
+                if (roads.contains(next)) {
+                    // Only join head-on: the tile we come from may touch no other road.
+                    if (touchesRoadExcept(current, roads, next, previous.get(current))) continue;
+                    List<Cell> path = new ArrayList<>();
+                    for (Cell cell = current; cell != null && !cell.equals(from); cell = previous.get(cell)) path.add(cell);
+                    Collections.reverse(path);
+                    return path;
+                }
+                if (previous.containsKey(next) || !at(interior, next.x, next.z) || blocked.contains(next)) continue;
+                if (touchesRoadExcept(next, roads, new Cell(next.x + d[0], next.z + d[1]), current)) continue;
+                previous.put(next, current);
+                queue.add(next);
+            }
+        }
+        return null;
+    }
+
+    private static boolean touchesRoadExcept(Cell cell, Set<Cell> roads, Cell allowedA, Cell allowedB) {
+        for (int side = 0; side < 4; side++) {
+            int[] d = step(side);
+            Cell neighbour = new Cell(cell.x + d[0], cell.z + d[1]);
+            if (neighbour.equals(allowedA) || neighbour.equals(allowedB)) continue;
+            if (roads.contains(neighbour)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Straight side streets branching off existing roads. Each stops at the wall, the castle, or
+     * where it would run right alongside another road; one that reaches another road joins it.
+     */
+    private static void addSideStreets(boolean[][] interior, Set<Cell> roads, Set<Cell> castle, int count, Random random) {
+        int added = 0;
+        for (int attempt = 0; attempt < count * 30 && added < count; attempt++) {
+            List<Cell> existing = new ArrayList<>(roads);
+            Cell from = existing.get(random.nextInt(existing.size()));
+            int direction = random.nextInt(4);
+            int[] d = step(direction), side = step((direction + 1) % 4);
+            int length = 4 + random.nextInt(11);
+            List<Cell> street = new ArrayList<>();
+            Cell current = from;
+            boolean joined = false;
+            for (int i = 0; i < length; i++) {
+                Cell next = new Cell(current.x + d[0], current.z + d[1]);
+                if (roads.contains(next)) { joined = !street.isEmpty(); break; }
+                if (!at(interior, next.x, next.z) || castle.contains(next)) break;
+                // Do not run alongside another road (that would make a double-wide street).
+                Cell left = new Cell(next.x + side[0], next.z + side[1]);
+                Cell right = new Cell(next.x - side[0], next.z - side[1]);
+                if (roads.contains(left) || roads.contains(right)) break;
+                street.add(next);
+                current = next;
+            }
+            if (street.size() >= 3 || (joined && street.size() >= 2)) {
+                roads.addAll(street);
+                added++;
+            }
+        }
     }
 
     /**
@@ -433,7 +638,7 @@ public final class KingdomLayout {
 
     // ---- Gardens, trees and planters -----------------------------------------------------------
 
-    private static List<Filler> placeFillers(Spec spec, boolean[][] interior, boolean[][] taken, Random random) {
+    private static List<Filler> placeFillers(Spec spec, boolean[][] interior, boolean[][] taken, Style style, Random random) {
         List<Filler> placed = new ArrayList<>();
         List<Cell> positions = new ArrayList<>();
         for (int z = 0; z < GRID; z++) for (int x = 0; x < GRID; x++) positions.add(new Cell(x, z));
@@ -447,13 +652,13 @@ public final class KingdomLayout {
             Size size = spec.trees.get(i);
             (size.width * size.depth <= SMALL_TREE_AREA ? small : big).add(i);
         }
-        placeTrees(spec, big, Math.max(2, free / FREE_TILES_PER_BIG_TREE), BIG_TREE_SPACING,
+        placeTrees(spec, big, Math.max(2, (int) (free * style.treeFactor / FREE_TILES_PER_BIG_TREE)), BIG_TREE_SPACING,
                 interior, taken, positions, placed, random);
 
         if (spec.garden != null) {
             Collections.shuffle(positions, random);
             for (Cell cell : positions) {
-                if (random.nextInt(4) != 0) continue;
+                if (random.nextInt(style.gardenOdds) != 0) continue;
                 Placement garden = fit(spec.garden, 0, 0, cell, interior, taken);
                 if (garden == null) continue;
                 placed.add(new Filler(garden, FillerKind.GARDEN));
@@ -461,7 +666,7 @@ public final class KingdomLayout {
             }
         }
 
-        placeTrees(spec, small, Math.max(8, free / FREE_TILES_PER_SMALL_TREE), SMALL_TREE_SPACING,
+        placeTrees(spec, small, Math.max(8, (int) (free * style.treeFactor / FREE_TILES_PER_SMALL_TREE)), SMALL_TREE_SPACING,
                 interior, taken, positions, placed, random);
 
         if (!spec.planters.isEmpty()) {

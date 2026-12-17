@@ -40,7 +40,7 @@ public final class KingdomGenerator {
     private static final int TILE = KingdomLayout.TILE;
     private static final int MIN_POPULATION = 150;
     private static final int MAX_POPULATION = 180;
-    private static final int PLAN_ATTEMPTS = 8;
+    private static final int PLAN_ATTEMPTS = 16;
     /**
      * t7wall and t7wallgate are 7 blocks thick (5 long) and t7wallcorner is 7 by 7. Each wall
      * stands on its boundary tile and overhangs the tile's outer edge by the remaining 2 blocks.
