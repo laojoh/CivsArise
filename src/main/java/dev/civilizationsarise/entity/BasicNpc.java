@@ -1,5 +1,6 @@
 package dev.civilizationsarise.entity;
 
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.resources.ResourceLocation;
@@ -26,6 +27,7 @@ import net.minecraft.world.entity.ai.goal.Goal;
 import net.minecraft.world.entity.ai.goal.FloatGoal;
 import net.minecraft.world.entity.ai.goal.FollowOwnerGoal;
 import net.minecraft.world.entity.ai.goal.LookAtPlayerGoal;
+import net.minecraft.world.entity.ai.goal.MoveTowardsRestrictionGoal;
 import net.minecraft.world.entity.ai.goal.RangedBowAttackGoal;
 import net.minecraft.world.entity.ai.goal.RandomLookAroundGoal;
 import net.minecraft.world.entity.ai.goal.SitWhenOrderedToGoal;
@@ -57,6 +59,10 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
     private static final String TAG_WALL_GUARD = "CivsWallGuard";
     private static final String TAG_FORMATION_MODE = "CivsFormationMode";
     private static final String TAG_FORMATION_SLOT = "CivsFormationSlot";
+    private static final String TAG_HOME = "CivsHome";
+    private static final String TAG_HOME_RADIUS = "CivsHomeRadius";
+    /** How far past its home area a kingdom soldier will chase an enemy before giving up. */
+    private static final double HOME_CHASE_RANGE = 24.0;
     private int tier = 0;
     private int enchantmentLevel = 0;
     // Kept as a supply count; the NPC renders one real food item while eating each supply.
@@ -144,6 +150,8 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
             @Override public boolean canContinueToUse() { return !wallGuard && !formationMode && super.canContinueToUse(); }
         });
         this.goalSelector.addGoal(5, new FormationGoal(this));
+        // Kingdom soldiers walk back to their post after a fight; owned NPCs have no home and skip this.
+        this.goalSelector.addGoal(5, new MoveTowardsRestrictionGoal(this, 1.0));
         this.goalSelector.addGoal(6, new WaterAvoidingRandomStrollGoal(this, 0.8) {
             @Override public boolean canUse() { return !wallGuard && !formationMode && super.canUse(); }
             @Override public boolean canContinueToUse() { return !wallGuard && !formationMode && super.canContinueToUse(); }
@@ -365,6 +373,36 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
     boolean isAllyOf(BasicNpc other) {
         if (other.opposing != this.opposing) return false;
         return !(this.wallGuard && other.isTame()) && !(other.wallGuard && this.isTame());
+    }
+
+    /**
+     * Gives a kingdom soldier a post: it wanders only within {@code radius} blocks of {@code home},
+     * returns there after fights, and will not chase enemies far beyond it.
+     */
+    public void setHome(BlockPos home, int radius) {
+        this.restrictTo(home, radius);
+        this.setPersistenceRequired();
+    }
+
+    /** True if the target is close enough to this NPC's home to chase (always true without a home). */
+    boolean withinHomeLeash(LivingEntity target) {
+        if (this.isTame() || !this.hasRestriction()) return true;
+        double reach = this.getRestrictRadius() + HOME_CHASE_RANGE;
+        return target.distanceToSqr(this.getRestrictCenter().getCenter()) <= reach * reach;
+    }
+
+    /** Sets the emerald enchantment level (1-4) directly, for spawned kingdom soldiers. */
+    public void setEnchantmentForCommand(int level) {
+        if (level < 1 || level > 4 || this.tier <= 0) return;
+        this.enchantmentLevel = level;
+        applyEnchantments();
+    }
+
+    /** Puts a totem of undying in the off hand (Tier III and up only, matching the player upgrade). */
+    public void giveTotem() {
+        if (this.tier < 3) return;
+        this.hasTotem = true;
+        this.setItemSlot(EquipmentSlot.OFFHAND, new ItemStack(Items.TOTEM_OF_UNDYING));
     }
 
     /** Drops a target for a few seconds, so target goals do not immediately re-acquire it. */
@@ -626,6 +664,11 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
         tag.putBoolean(TAG_WALL_GUARD, this.wallGuard);
         tag.putBoolean(TAG_FORMATION_MODE, this.formationMode);
         tag.putInt(TAG_FORMATION_SLOT, this.formationSlot);
+        // Vanilla does not save a mob's restriction area, so kingdom soldiers store their post here.
+        if (this.hasRestriction()) {
+            tag.putLong(TAG_HOME, this.getRestrictCenter().asLong());
+            tag.putInt(TAG_HOME_RADIUS, (int) this.getRestrictRadius());
+        }
     }
 
     @Override
@@ -639,5 +682,8 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
         this.wallGuard = tag.getBoolean(TAG_WALL_GUARD);
         this.formationMode = tag.getBoolean(TAG_FORMATION_MODE);
         this.formationSlot = Math.max(0, tag.getInt(TAG_FORMATION_SLOT));
+        if (tag.contains(TAG_HOME) && tag.getInt(TAG_HOME_RADIUS) > 0) {
+            this.restrictTo(BlockPos.of(tag.getLong(TAG_HOME)), tag.getInt(TAG_HOME_RADIUS));
+        }
     }
 }

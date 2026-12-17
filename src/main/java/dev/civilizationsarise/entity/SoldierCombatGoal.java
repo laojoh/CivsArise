@@ -223,6 +223,7 @@ final class SoldierCombatGoal extends Goal {
     }
 
     private boolean withinLeash(LivingEntity target) {
+        if (!this.npc.withinHomeLeash(target)) return false;
         LivingEntity owner = this.npc.getOwner();
         if (owner == null || !this.npc.isTame()) return true;
         if (this.npc.isInFormation()) return target.distanceTo(owner) <= FORMATION_LEASH;

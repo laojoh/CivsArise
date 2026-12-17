@@ -106,6 +106,8 @@ final class SoldierTargetGoal extends Goal {
         // Soldiers holding formation only take on enemies that come close to their commander.
         LivingEntity owner = this.npc.getOwner();
         if (this.npc.isInFormation() && owner != null && entity.distanceTo(owner) > 12.0) return false;
+        // Kingdom soldiers ignore enemies too far from their post to chase.
+        if (!this.npc.withinHomeLeash(entity)) return false;
         if (entity instanceof BasicNpc other) {
             return !this.npc.isAllyOf(other);
         }

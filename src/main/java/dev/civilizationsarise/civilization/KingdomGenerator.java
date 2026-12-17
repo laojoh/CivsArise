@@ -25,11 +25,14 @@ import net.minecraft.world.level.block.Mirror;
 import net.minecraft.world.level.block.Rotation;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.level.levelgen.structure.BoundingBox;
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructurePlaceSettings;
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.Optional;
 import java.util.Random;
 
@@ -70,7 +73,7 @@ public final class KingdomGenerator {
         return ResourceLocation.fromNamespaceAndPath(CivilizationsArise.MOD_ID, "t7/" + path);
     }
 
-    public record Result(int population, int houses, BlockPos center, int roadTiles, int wallGuards) {}
+    public record Result(int population, int houses, BlockPos center, int roadTiles, int wallGuards, int soldiers) {}
 
     public static Optional<Result> generate(ServerLevel level, BlockPos center, int population) {
         if (population < MIN_POPULATION || population > MAX_POPULATION) return Optional.empty();
@@ -130,7 +133,35 @@ public final class KingdomGenerator {
             placeTile(level, corner.get(), target, rotation, random);
         }
         int wallGuards = spawnWallGuards(level, origin, grid, layout.footprint(), layout.walls(), wall.get());
-        return Optional.of(new Result(population, layout.houses().size(), origin, layout.roads().size(), wallGuards));
+        int soldiers = spawnSoldiers(level, origin, grid, layout, castle.get(), population, random);
+        return Optional.of(new Result(population, layout.houses().size(), origin, layout.roads().size(),
+                wallGuards, soldiers));
+    }
+
+    /** Hands the layout's gates, roads and castle position to {@link KingdomGarrison} to place the population. */
+    private static int spawnSoldiers(ServerLevel level, BlockPos origin, int grid, Layout layout,
+                                     StructureTemplate castle, int population, RandomSource random) {
+        CivilizationTier tier = CivilizationTierCalculator.at(level.getSeed(), origin.getX(), origin.getZ());
+        Set<Cell> gateCells = new HashSet<>();
+        List<BlockPos> gateSpots = new ArrayList<>();
+        for (KingdomLayout.Gate gate : layout.gates()) {
+            gateCells.add(gate.cell());
+            gateSpots.add(tileCenter(origin, grid, gate.inside()));
+        }
+        // Gate tiles are wall pieces, not street, so nobody is placed on top of them.
+        List<BlockPos> roadSpots = new ArrayList<>();
+        for (Cell road : layout.roads()) {
+            if (!gateCells.contains(road)) roadSpots.add(tileCenter(origin, grid, road));
+        }
+        Rotation rotation = Rotation.values()[layout.castle().rotation()];
+        BlockPos castleTarget = tileWorld(origin, grid, layout.castle().cell());
+        BoundingBox castleBox = castle.getBoundingBox(new StructurePlaceSettings().setRotation(rotation),
+                castle.getZeroPositionWithTransform(castleTarget, Mirror.NONE, rotation));
+        return KingdomGarrison.spawn(level, tier, population, gateSpots, roadSpots, castleBox, random);
+    }
+
+    private static BlockPos tileCenter(BlockPos origin, int grid, Cell cell) {
+        return tileWorld(origin, grid, cell).offset(TILE / 2, 0, TILE / 2);
     }
 
     /** Spawns one archer on each straight wall segment, leaving gates and corner overlaps clear. */
@@ -152,6 +183,8 @@ public final class KingdomGenerator {
             BasicNpc guard = ModEntities.BASIC_NPC.get().create(level);
             if (guard == null) continue;
             guard.setWallGuard(true);
+            // Same hostile faction as the kingdom's soldiers, so the two never fight each other.
+            guard.setOpposing(true);
             guard.setTierForCommand(4);
             guard.setPersistenceRequired();
             guard.moveTo(templateOrigin.getX() + width / 2.0, templateOrigin.getY() + size.getY(),
