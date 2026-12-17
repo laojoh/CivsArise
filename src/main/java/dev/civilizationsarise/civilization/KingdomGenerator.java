@@ -1,6 +1,8 @@
 package dev.civilizationsarise.civilization;
 
 import dev.civilizationsarise.CivilizationsArise;
+import dev.civilizationsarise.entity.BasicNpc;
+import dev.civilizationsarise.entity.ModEntities;
 import dev.civilizationsarise.civilization.KingdomLayout.Cell;
 import dev.civilizationsarise.civilization.KingdomLayout.Corner;
 import dev.civilizationsarise.civilization.KingdomLayout.Filler;
@@ -68,7 +70,7 @@ public final class KingdomGenerator {
         return ResourceLocation.fromNamespaceAndPath(CivilizationsArise.MOD_ID, "t7/" + path);
     }
 
-    public record Result(int population, int houses, BlockPos center, int roadTiles) {}
+    public record Result(int population, int houses, BlockPos center, int roadTiles, int wallGuards) {}
 
     public static Optional<Result> generate(ServerLevel level, BlockPos center, int population) {
         if (population < MIN_POPULATION || population > MAX_POPULATION) return Optional.empty();
@@ -127,7 +129,69 @@ public final class KingdomGenerator {
             clearTemplateVolume(level, corner.get(), target, rotation);
             placeTile(level, corner.get(), target, rotation, random);
         }
-        return Optional.of(new Result(population, layout.houses().size(), origin, layout.roads().size()));
+        int wallGuards = spawnWallGuards(level, origin, grid, layout.footprint(), layout.walls(), wall.get());
+        return Optional.of(new Result(population, layout.houses().size(), origin, layout.roads().size(), wallGuards));
+    }
+
+    /** Spawns one archer on each straight wall segment, leaving gates and corner overlaps clear. */
+    private static int spawnWallGuards(ServerLevel level, BlockPos origin, int grid, boolean[][] footprint,
+                                       List<WallPiece> walls, StructureTemplate wallTemplate) {
+        int spawned = 0;
+        for (WallPiece piece : walls) {
+            if (piece.gate() || !hasStraightWallRun(footprint, piece)) continue;
+
+            Rotation rotation = wallRotation(piece);
+            BlockPos target = wallPosition(origin, grid, piece);
+            BlockPos templateOrigin = wallTemplate.getZeroPositionWithTransform(target, Mirror.NONE, rotation);
+            Vec3i size = wallTemplate.getSize();
+            boolean quarterTurn = rotation == Rotation.CLOCKWISE_90
+                    || rotation == Rotation.COUNTERCLOCKWISE_90;
+            int width = quarterTurn ? size.getZ() : size.getX();
+            int depth = quarterTurn ? size.getX() : size.getZ();
+
+            BasicNpc guard = ModEntities.BASIC_NPC.get().create(level);
+            if (guard == null) continue;
+            guard.setWallGuard(true);
+            guard.setTierForCommand(4);
+            guard.setPersistenceRequired();
+            guard.moveTo(templateOrigin.getX() + width / 2.0, templateOrigin.getY() + size.getY(),
+                    templateOrigin.getZ() + depth / 2.0, wallFacingYaw(piece.side()), 0.0F);
+            if (level.addFreshEntity(guard)) spawned++;
+        }
+        return spawned;
+    }
+
+    /** Keeps defenders away from corners where the separate corner template covers the wall ends. */
+    private static boolean hasStraightWallRun(boolean[][] footprint, WallPiece piece) {
+        int stepX = piece.side() == KingdomLayout.NORTH || piece.side() == KingdomLayout.SOUTH ? 1 : 0;
+        int stepZ = stepX == 0 ? 1 : 0;
+        int x = piece.cell().x();
+        int z = piece.cell().z();
+        for (int distance = -2; distance <= 2; distance++) {
+            int checkX = x + stepX * distance;
+            int checkZ = z + stepZ * distance;
+            if (!isBoundarySide(footprint, checkX, checkZ, piece.side())) return false;
+        }
+        return true;
+    }
+
+    private static boolean isBoundarySide(boolean[][] footprint, int x, int z, int side) {
+        if (z < 0 || z >= footprint.length || x < 0 || x >= footprint[z].length || !footprint[z][x]) return false;
+        return switch (side) {
+            case KingdomLayout.NORTH -> z == 0 || !footprint[z - 1][x];
+            case KingdomLayout.EAST -> x == footprint[z].length - 1 || !footprint[z][x + 1];
+            case KingdomLayout.SOUTH -> z == footprint.length - 1 || !footprint[z + 1][x];
+            default -> x == 0 || !footprint[z][x - 1];
+        };
+    }
+
+    private static float wallFacingYaw(int side) {
+        return switch (side) {
+            case KingdomLayout.NORTH -> 180.0F;
+            case KingdomLayout.EAST -> -90.0F;
+            case KingdomLayout.SOUTH -> 0.0F;
+            default -> 90.0F;
+        };
     }
 
     private static List<StructureTemplate> load(ServerLevel level, List<ResourceLocation> ids) {

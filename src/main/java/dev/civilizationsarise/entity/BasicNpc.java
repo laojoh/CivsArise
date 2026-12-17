@@ -20,6 +20,7 @@ import net.minecraft.world.entity.ai.goal.FloatGoal;
 import net.minecraft.world.entity.ai.goal.FollowOwnerGoal;
 import net.minecraft.world.entity.ai.goal.LookAtPlayerGoal;
 import net.minecraft.world.entity.ai.goal.MeleeAttackGoal;
+import net.minecraft.world.entity.ai.goal.RangedBowAttackGoal;
 import net.minecraft.world.entity.ai.goal.RandomLookAroundGoal;
 import net.minecraft.world.entity.ai.goal.SitWhenOrderedToGoal;
 import net.minecraft.world.entity.ai.goal.WaterAvoidingRandomStrollGoal;
@@ -27,7 +28,10 @@ import net.minecraft.world.entity.ai.goal.target.HurtByTargetGoal;
 import net.minecraft.world.entity.ai.goal.target.OwnerHurtByTargetGoal;
 import net.minecraft.world.entity.ai.goal.target.OwnerHurtTargetGoal;
 import net.minecraft.world.entity.ai.goal.target.NearestAttackableTargetGoal;
+import net.minecraft.world.entity.monster.RangedAttackMob;
+import net.minecraft.world.entity.projectile.Arrow;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.sounds.SoundEvents;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
@@ -39,12 +43,13 @@ import net.minecraft.world.level.Level;
 
 import java.util.EnumSet;
 
-public final class BasicNpc extends TamableAnimal {
+public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
     private static final String TAG_TIER = "CivsTier";
     private static final String TAG_ENCHANTMENT = "CivsEnchantment";
     private static final String TAG_HEALING_SUPPLIES = "CivsHealingSupplies";
     private static final String TAG_HAS_TOTEM = "CivsHasTotem";
     private static final String TAG_OPPOSING = "CivsOpposing";
+    private static final String TAG_WALL_GUARD = "CivsWallGuard";
     private static final String TAG_FORMATION_MODE = "CivsFormationMode";
     private static final String TAG_FORMATION_SLOT = "CivsFormationSlot";
     private int tier = 0;
@@ -53,6 +58,7 @@ public final class BasicNpc extends TamableAnimal {
     private int healingSupplies = 0;
     private boolean hasTotem = false;
     private boolean opposing = false;
+    private boolean wallGuard = false;
     // Formation orders suppress combat chasing and random wandering until another order is given.
     private boolean formationMode = false;
     private int formationSlot = 0;
@@ -68,7 +74,7 @@ public final class BasicNpc extends TamableAnimal {
                 .add(Attributes.MAX_HEALTH, 24.0)
                 .add(Attributes.MOVEMENT_SPEED, 0.30)
                 .add(Attributes.ATTACK_DAMAGE, 4.0)
-                .add(Attributes.FOLLOW_RANGE, 24.0);
+                .add(Attributes.FOLLOW_RANGE, 48.0);
     }
 
     @Override
@@ -78,27 +84,33 @@ public final class BasicNpc extends TamableAnimal {
         this.goalSelector.addGoal(2, new SitWhenOrderedToGoal(this));
         // Following and fighting are paused in formation mode so those goals cannot pull NPCs off-slot.
         this.goalSelector.addGoal(3, new MeleeAttackGoal(this, 1.15, true) {
-            @Override public boolean canUse() { return !formationMode && super.canUse(); }
-            @Override public boolean canContinueToUse() { return !formationMode && super.canContinueToUse(); }
+            @Override public boolean canUse() { return !wallGuard && super.canUse(); }
+            @Override public boolean canContinueToUse() { return !wallGuard && super.canContinueToUse(); }
+        });
+        // Wall guards use the same target selection and faction rules, but attack with bows.
+        this.goalSelector.addGoal(3, new RangedBowAttackGoal<>(this, 1.0, 35, 48.0F) {
+            @Override public boolean canUse() { return wallGuard && super.canUse(); }
+            @Override public boolean canContinueToUse() { return wallGuard && super.canContinueToUse(); }
         });
         this.goalSelector.addGoal(4, new FollowOwnerGoal(this, 1.1, 6.0F, 2.0F) {
-            @Override public boolean canUse() { return !formationMode && super.canUse(); }
-            @Override public boolean canContinueToUse() { return !formationMode && super.canContinueToUse(); }
+            @Override public boolean canUse() { return !wallGuard && !formationMode && super.canUse(); }
+            @Override public boolean canContinueToUse() { return !wallGuard && !formationMode && super.canContinueToUse(); }
         });
         this.goalSelector.addGoal(5, new FormationGoal(this));
         this.goalSelector.addGoal(6, new WaterAvoidingRandomStrollGoal(this, 0.8) {
-            @Override public boolean canUse() { return !formationMode && super.canUse(); }
-            @Override public boolean canContinueToUse() { return !formationMode && super.canContinueToUse(); }
+            @Override public boolean canUse() { return !wallGuard && !formationMode && super.canUse(); }
+            @Override public boolean canContinueToUse() { return !wallGuard && !formationMode && super.canContinueToUse(); }
         });
         this.goalSelector.addGoal(7, new LookAtPlayerGoal(this, Player.class, 8.0F));
         this.goalSelector.addGoal(8, new RandomLookAroundGoal(this));
 
         this.targetSelector.addGoal(0, new NearestAttackableTargetGoal<>(this, BasicNpc.class, 10, true, false,
                 // Both sides ignore allies and automatically target the opposing NPC faction.
-                target -> target instanceof BasicNpc other && other.opposing != this.opposing));
+                target -> target instanceof BasicNpc other
+                        && (other.opposing != this.opposing || (this.wallGuard && other.isTame()))));
         this.targetSelector.addGoal(1, new NearestAttackableTargetGoal<>(this, Player.class, 10, true, false,
-                target -> this.opposing && target instanceof Player player
-                        && !player.isCreative() && !player.isSpectator()));
+                target -> (this.opposing || this.wallGuard) && target instanceof Player player
+                        && !player.isCreative() && !player.isSpectator() && !this.isOwnedBy(player)));
         this.targetSelector.addGoal(2, new OwnerHurtByTargetGoal(this));
         this.targetSelector.addGoal(3, new OwnerHurtTargetGoal(this));
         this.targetSelector.addGoal(4, new HurtByTargetGoal(this));
@@ -205,7 +217,8 @@ public final class BasicNpc extends TamableAnimal {
         this.setItemSlot(EquipmentSlot.CHEST, new ItemStack(chestplate));
         this.setItemSlot(EquipmentSlot.LEGS, new ItemStack(leggings));
         this.setItemSlot(EquipmentSlot.FEET, new ItemStack(boots));
-        this.setItemSlot(EquipmentSlot.MAINHAND, new ItemStack(this.random.nextBoolean() ? sword : axe));
+        this.setItemSlot(EquipmentSlot.MAINHAND, this.wallGuard
+                ? createWallGuardBow() : new ItemStack(this.random.nextBoolean() ? sword : axe));
         if (this.tier >= 3 && this.getItemBySlot(EquipmentSlot.OFFHAND).isEmpty()) {
             this.setItemSlot(EquipmentSlot.OFFHAND, new ItemStack(Items.SHIELD));
         }
@@ -216,11 +229,46 @@ public final class BasicNpc extends TamableAnimal {
         int protection = this.enchantmentLevel;
         int sharpness = this.enchantmentLevel == 4 ? 5 : this.enchantmentLevel;
         Holder<Enchantment> protectionType = this.level().registryAccess().lookupOrThrow(Registries.ENCHANTMENT).getOrThrow(Enchantments.PROTECTION);
-        Holder<Enchantment> sharpnessType = this.level().registryAccess().lookupOrThrow(Registries.ENCHANTMENT).getOrThrow(Enchantments.SHARPNESS);
+        Holder<Enchantment> weaponEnchantment = this.level().registryAccess().lookupOrThrow(Registries.ENCHANTMENT)
+                .getOrThrow(this.wallGuard ? Enchantments.POWER : Enchantments.SHARPNESS);
         for (EquipmentSlot slot : new EquipmentSlot[]{EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET}) {
             enchant(this.getItemBySlot(slot), protectionType, protection);
         }
-        enchant(this.getItemBySlot(EquipmentSlot.MAINHAND), sharpnessType, sharpness);
+        enchant(this.getItemBySlot(EquipmentSlot.MAINHAND), weaponEnchantment,
+                this.wallGuard && sharpness == 5 ? 5 : sharpness);
+    }
+
+    /** Creates a bow with a varied, but always useful, enchantment set for a wall defender. */
+    private ItemStack createWallGuardBow() {
+        ItemStack bow = new ItemStack(Items.BOW);
+        var enchantments = this.level().registryAccess().lookupOrThrow(Registries.ENCHANTMENT);
+        enchant(bow, enchantments.getOrThrow(Enchantments.POWER), 1 + this.random.nextInt(4));
+        if (this.random.nextBoolean()) {
+            enchant(bow, enchantments.getOrThrow(Enchantments.PUNCH), 1 + this.random.nextInt(2));
+        }
+        if (this.random.nextInt(3) == 0) {
+            enchant(bow, enchantments.getOrThrow(Enchantments.FLAME), 1);
+        }
+        enchant(bow, enchantments.getOrThrow(Enchantments.UNBREAKING), 3);
+        return bow;
+    }
+
+    /** Fires an arrow carrying the bow stack so Power, Punch, and Flame are applied on hit. */
+    @Override
+    public void performRangedAttack(LivingEntity target, float velocity) {
+        ItemStack bow = this.getItemBySlot(EquipmentSlot.MAINHAND);
+        if (!this.wallGuard || !bow.is(Items.BOW)) return;
+
+        ItemStack arrowStack = new ItemStack(Items.ARROW);
+        Arrow arrow = new Arrow(this.level(), this, arrowStack, bow.copy());
+        double dx = target.getX() - this.getX();
+        double dz = target.getZ() - this.getZ();
+        double horizontalDistance = Math.sqrt(dx * dx + dz * dz);
+        double dy = target.getY() + target.getBbHeight() / 3.0 - arrow.getY() + horizontalDistance * 0.2;
+        arrow.shoot(dx, dy, dz, velocity, 14.0F - this.level().getDifficulty().getId() * 4.0F);
+        this.playSound(SoundEvents.SKELETON_SHOOT, 1.0F,
+                1.0F / (this.random.nextFloat() * 0.4F + 0.8F));
+        this.level().addFreshEntity(arrow);
     }
 
     private void enchant(ItemStack stack, Holder<Enchantment> enchantment, int level) {
@@ -252,6 +300,11 @@ public final class BasicNpc extends TamableAnimal {
     public void setOpposing(boolean opposing) {
         this.opposing = opposing;
         this.setPersistenceRequired();
+    }
+
+    /** Marks this NPC as a stationary perimeter defender instead of a follower or melee fighter. */
+    public void setWallGuard(boolean wallGuard) {
+        this.wallGuard = wallGuard;
     }
 
     public void setFormationOrder(int slot) {
@@ -347,8 +400,8 @@ public final class BasicNpc extends TamableAnimal {
 
         private LivingEntity owner() { return this.npc.getOwner(); }
         // This goal stays active even at the destination to keep random strolling from restarting.
-        @Override public boolean canUse() { return this.npc.formationMode; }
-        @Override public boolean canContinueToUse() { return this.npc.formationMode; }
+        @Override public boolean canUse() { return !this.npc.wallGuard && this.npc.formationMode; }
+        @Override public boolean canContinueToUse() { return !this.npc.wallGuard && this.npc.formationMode; }
         // Vanilla ticks most goals only every other tick, on even or odd ticks depending on the
         // entity id. Checking tickCount % 10 then never fired for odd-id NPCs, so about half of
         // them never moved. Tick every time and count our own re-path delay instead.
@@ -401,9 +454,13 @@ public final class BasicNpc extends TamableAnimal {
 
     @Override
     public boolean canAttack(LivingEntity target) {
-        if (target instanceof BasicNpc other && this.opposing == other.opposing) return false;
-        if (target instanceof Player player
-                && (!this.opposing || player.isCreative() || player.isSpectator())) return false;
+        if (target instanceof BasicNpc other && this.opposing == other.opposing
+                && !(this.wallGuard && other.isTame())) return false;
+        if (target instanceof Player player) {
+            if (player.isCreative() || player.isSpectator() || this.isOwnedBy(player)) return false;
+            // Hostile NPCs and wall guards attack on sight; peaceful allies only retaliate when hit.
+            if (!this.opposing && !this.wallGuard && this.getLastHurtByMob() != player) return false;
+        }
         return super.canAttack(target);
     }
 
@@ -416,6 +473,7 @@ public final class BasicNpc extends TamableAnimal {
         tag.putInt(TAG_HEALING_SUPPLIES, this.healingSupplies);
         tag.putBoolean(TAG_HAS_TOTEM, this.hasTotem);
         tag.putBoolean(TAG_OPPOSING, this.opposing);
+        tag.putBoolean(TAG_WALL_GUARD, this.wallGuard);
         tag.putBoolean(TAG_FORMATION_MODE, this.formationMode);
         tag.putInt(TAG_FORMATION_SLOT, this.formationSlot);
     }
@@ -428,6 +486,7 @@ public final class BasicNpc extends TamableAnimal {
         this.healingSupplies = tag.getInt(TAG_HEALING_SUPPLIES);
         this.hasTotem = tag.getBoolean(TAG_HAS_TOTEM);
         this.opposing = tag.getBoolean(TAG_OPPOSING);
+        this.wallGuard = tag.getBoolean(TAG_WALL_GUARD);
         this.formationMode = tag.getBoolean(TAG_FORMATION_MODE);
         this.formationSlot = Math.max(0, tag.getInt(TAG_FORMATION_SLOT));
     }

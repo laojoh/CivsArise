@@ -224,7 +224,8 @@ public final class CivsCommands {
         var kingdom = result.get();
         source.sendSuccess(() -> Component.literal("Generated a Tier VII kingdom for " + kingdom.population()
                 + " people with " + kingdom.houses() + " houses, four gates, and " + kingdom.roadTiles()
-                + " road tiles at " + kingdom.center().toShortString() + "."), false);
+                + " road tiles plus " + kingdom.wallGuards() + " wall guards at "
+                + kingdom.center().toShortString() + "."), false);
         return Command.SINGLE_SUCCESS;
     }
 }
