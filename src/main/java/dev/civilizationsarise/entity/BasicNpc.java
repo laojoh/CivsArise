@@ -3,7 +3,6 @@ package dev.civilizationsarise.entity;
 import net.minecraft.core.Holder;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.resources.ResourceLocation;
-import net.minecraft.util.Mth;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.ai.attributes.AttributeInstance;
@@ -22,6 +21,7 @@ import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.TamableAnimal;
 import net.minecraft.world.entity.ai.attributes.AttributeSupplier;
 import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.entity.ai.control.MoveControl;
 import net.minecraft.world.entity.ai.goal.Goal;
 import net.minecraft.world.entity.ai.goal.FloatGoal;
 import net.minecraft.world.entity.ai.goal.FollowOwnerGoal;
@@ -79,14 +79,44 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
     private int lastAlertTick = -100;
     private float healingStrafeSide = 1.0F;
 
+    /*
+     * Movement speeds tuned to match a player. A mob's ground speed in blocks per second is about
+     * 44 * s^2, where s = MOVEMENT_SPEED * the goal's speed multiplier (Minecraft applies s twice).
+     * A walking player covers 4.32 blocks/s and a sprinting one 5.61, so:
+     *   walk:   s = 0.313  (multiplier 1.0)
+     *   sprint: s = 0.357  (multiplier 1.14, i.e. sqrt(1.3), the same +30% a player's sprint gives)
+     * Vanilla sprinting is never used for speed, because it would add +30% to s and therefore +69% speed.
+     */
+    static final double WALK_SPEED = 0.313;
+    static final double SPRINT_MULTIPLIER = 1.14;
+    /** Players move at 20% speed while eating or holding up a shield. */
+    static final float USING_ITEM_SLOWDOWN = 0.2F;
+
     public BasicNpc(EntityType<? extends TamableAnimal> type, Level level) {
         super(type, level);
+        this.moveControl = new PlayerPaceMoveControl(this);
+    }
+
+    /**
+     * Vanilla strafing always runs at a quarter of the mob's speed. Use the full walking speed instead,
+     * so a strafe input of 1.0 moves exactly as fast as a player strafing.
+     */
+    private static final class PlayerPaceMoveControl extends MoveControl {
+        private PlayerPaceMoveControl(Mob mob) {
+            super(mob);
+        }
+
+        @Override
+        public void strafe(float forward, float sideways) {
+            super.strafe(forward, sideways);
+            this.speedModifier = 1.0;
+        }
     }
 
     public static AttributeSupplier.Builder createAttributes() {
         return Mob.createMobAttributes()
                 .add(Attributes.MAX_HEALTH, 24.0)
-                .add(Attributes.MOVEMENT_SPEED, 0.30)
+                .add(Attributes.MOVEMENT_SPEED, WALK_SPEED)
                 .add(Attributes.ATTACK_DAMAGE, 4.0)
                 // Players' base attack speed, so weapon modifiers give the real sword/axe cooldowns.
                 .add(Attributes.ATTACK_SPEED, 4.0)
@@ -106,7 +136,7 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
             @Override public boolean canUse() { return wallGuard && super.canUse(); }
             @Override public boolean canContinueToUse() { return wallGuard && super.canContinueToUse(); }
         });
-        this.goalSelector.addGoal(4, new FollowOwnerGoal(this, 1.1, 6.0F, 2.0F) {
+        this.goalSelector.addGoal(4, new FollowOwnerGoal(this, SPRINT_MULTIPLIER, 6.0F, 2.0F) {
             @Override public boolean canUse() { return !wallGuard && !formationMode && super.canUse(); }
             @Override public boolean canContinueToUse() { return !wallGuard && !formationMode && super.canContinueToUse(); }
         });
@@ -383,7 +413,8 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
         this.getLookControl().setLookAt(target, 30.0F, 30.0F);
         this.lookAt(target, 30.0F, 30.0F);
         if (this.horizontalCollision) this.healingStrafeSide = -this.healingStrafeSide;
-        this.getMoveControl().strafe(-0.7F, 0.35F * this.healingStrafeSide);
+        // Eating slows a player to 20%, so this is a slow shuffle backwards, not a getaway.
+        this.getMoveControl().strafe(-0.9F * USING_ITEM_SLOWDOWN, 0.45F * USING_ITEM_SLOWDOWN * this.healingStrafeSide);
     }
 
     private void beginHealing() {
@@ -483,7 +514,7 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
                 this.npc.getNavigation().stop();
             } else if (--this.timeToRepath <= 0) {
                 this.timeToRepath = 10;
-                this.npc.getNavigation().moveTo(targetX, owner.getY(), targetZ, 1.1);
+                this.npc.getNavigation().moveTo(targetX, owner.getY(), targetZ, SPRINT_MULTIPLIER);
             }
         }
         @Override public void stop() { this.npc.getNavigation().stop(); }
@@ -514,12 +545,11 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
         return false;
     }
 
-    /** Melee hit with player rules: falling hits crit for +50%, sprinting hits knock back further. */
+    /** Melee hit with player rules: falling hits crit for +50%. No bonus knockback beyond a normal hit. */
     @Override
     public boolean doHurtTarget(Entity target) {
         boolean critical = this.fallDistance > 0.0F && !this.onGround() && !this.onClimbable()
                 && !this.isInWater() && !this.isPassenger();
-        boolean sprintHit = this.isSprinting();
         AttributeInstance damage = this.getAttribute(Attributes.ATTACK_DAMAGE);
         if (critical && damage != null) {
             damage.addOrUpdateTransientModifier(new AttributeModifier(CRIT_MODIFIER, 0.5,
@@ -538,14 +568,7 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
                     12, 0.3, 0.3, 0.3, 0.2);
             this.playSound(SoundEvents.PLAYER_ATTACK_CRIT, 1.0F, 1.0F);
         } else {
-            this.playSound(sprintHit ? SoundEvents.PLAYER_ATTACK_KNOCKBACK : SoundEvents.PLAYER_ATTACK_STRONG, 1.0F, 1.0F);
-        }
-        if (sprintHit && target instanceof LivingEntity living) {
-            float yaw = this.getYRot() * Mth.DEG_TO_RAD;
-            living.knockback(0.5, Mth.sin(yaw), -Mth.cos(yaw));
-            this.setDeltaMovement(this.getDeltaMovement().multiply(0.6, 1.0, 0.6));
-            // A sprint hit ends the sprint, which is what makes the next "w-tap" hit count again.
-            this.setSprinting(false);
+            this.playSound(SoundEvents.PLAYER_ATTACK_STRONG, 1.0F, 1.0F);
         }
         return true;
     }

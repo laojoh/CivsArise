@@ -17,7 +17,7 @@ import java.util.EnumSet;
  * <ul>
  *   <li>Respects the weapon's real attack cooldown (swords fast, axes slow) instead of a fixed timer.</li>
  *   <li>Jumps before swinging so the hit lands on the way down as a critical hit.</li>
- *   <li>Sprints into the swing for extra knockback, then steps back out of reach (a "w-tap").</li>
+ *   <li>Steps back out of reach after each hit, then comes back in when the weapon is ready.</li>
  *   <li>Circles the target between swings instead of standing still, swapping direction when blocked.</li>
  *   <li>Raises its shield while its own weapon recharges, and drops it just before swinging.</li>
  *   <li>Gives up on targets it cannot see for a while, or that drag it too far from its owner.</li>
@@ -32,6 +32,9 @@ final class SoldierCombatGoal extends Goal {
     private static final int MAX_UNSEEN_TICKS = 100;
     private static final double OWNER_LEASH = 32.0;
     private static final double FORMATION_LEASH = 12.0;
+    // Like a player: sprint to reach the fight and to step into a swing (see BasicNpc.WALK_SPEED).
+    private static final double APPROACH_SPEED = BasicNpc.SPRINT_MULTIPLIER;
+    private static final double STRIKE_SPEED = BasicNpc.SPRINT_MULTIPLIER;
 
     private final BasicNpc npc;
     private int attackCooldown;
@@ -119,16 +122,12 @@ final class SoldierCombatGoal extends Goal {
         }
     }
 
-    /** Sprints along a path toward a distant or hidden target, sometimes sprint-jumping to close faster. */
+    /** Walks along a path toward a distant or hidden target, without sprinting so players can outrun it. */
     private void approach(LivingEntity target, double distance) {
         lowerShield();
-        this.npc.setSprinting(true);
         if (--this.repathDelay <= 0) {
             this.repathDelay = 4 + this.npc.getRandom().nextInt(4) + (distance > 16.0 ? 8 : 0);
-            this.npc.getNavigation().moveTo(target, 1.2);
-        }
-        if (this.npc.onGround() && distance > 6.0 && this.npc.getRandom().nextInt(12) == 0) {
-            this.npc.getJumpControl().jump();
+            this.npc.getNavigation().moveTo(target, APPROACH_SPEED);
         }
     }
 
@@ -136,8 +135,7 @@ final class SoldierCombatGoal extends Goal {
     private void strike(LivingEntity target, double distance) {
         lowerShield();
         this.readyTicks++;
-        this.npc.setSprinting(true);
-        this.npc.getMoveControl().setWantedPosition(target.getX(), target.getY(), target.getZ(), 1.25);
+        this.npc.getMoveControl().setWantedPosition(target.getX(), target.getY(), target.getZ(), STRIKE_SPEED);
 
         boolean inReach = this.npc.isWithinMeleeAttackRange(target);
         boolean falling = !this.npc.onGround() && this.npc.getDeltaMovement().y < 0.0;
@@ -180,8 +178,10 @@ final class SoldierCombatGoal extends Goal {
 
         boolean blocking = shouldBlock(target, distance);
         if (blocking) raiseShield(); else lowerShield();
-        float sideways = this.strafeSide * (0.25F + 0.45F * skill) * (blocking ? 0.5F : 1.0F);
-        this.npc.getMoveControl().strafe(blocking ? forward * 0.5F : forward, sideways);
+        // Strafe inputs are fractions of walking speed; a raised shield slows to 20% like a player's.
+        float slow = blocking ? BasicNpc.USING_ITEM_SLOWDOWN : 1.0F;
+        float sideways = this.strafeSide * (0.4F + 0.6F * skill) * slow;
+        this.npc.getMoveControl().strafe(forward * slow, sideways);
     }
 
     private boolean shouldBlock(LivingEntity target, double distance) {
