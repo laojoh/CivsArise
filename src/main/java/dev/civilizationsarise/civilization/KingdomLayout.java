@@ -1,0 +1,618 @@
+package dev.civilizationsarise.civilization;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.Set;
+
+/**
+ * Plans a kingdom on a grid of five-block tiles, following kingdom-layout-prototype.html:
+ * <ol>
+ *   <li>a rounded footprint whose size grows with population;</li>
+ *   <li>a wall on every boundary tile (any tile without all eight neighbours inside);</li>
+ *   <li>one gate per side, near the middle of that side;</li>
+ *   <li>roads from each gate to a central hub, with a single bend where possible;</li>
+ *   <li>the castle anywhere clear of the roads, door facing the hub, joined by a branch road;</li>
+ *   <li>houses with a one-tile margin from roads, walls, the castle and each other.</li>
+ * </ol>
+ * Gardens, trees and planters then fill the open lots. This class uses no Minecraft types,
+ * so the layout can be generated and checked without a running game.
+ *
+ * <p>Sides and quarter turns share one numbering: 0 = north / no rotation, 1 = east / clockwise 90,
+ * 2 = south / 180, 3 = west / counter-clockwise 90. Grid x grows east, z grows south.
+ */
+public final class KingdomLayout {
+    public static final int TILE = 5;
+    public static final int NORTH = 0, EAST = 1, SOUTH = 2, WEST = 3;
+
+    /**
+     * The footprint is drawn on a grid of two-by-two tile blocks and then scaled up, so every
+     * straight wall run between corners is at least two tiles (ten blocks) long and the 7x7
+     * corner pieces at either end never overlap.
+     */
+    private static final int COARSE = 2;
+    /** Footprint size in coarse cells at the smallest population, and how much it grows by the largest. */
+    private static final int BASE_COARSE_SIZE = 24;
+    private static final int COARSE_GROWTH = 3;
+    /** Room for the largest footprint (size + growth + 1 random) plus two coarse cells of margin per side. */
+    private static final int GRID = COARSE * (BASE_COARSE_SIZE + COARSE_GROWTH + 1 + 4);
+
+    /** One house per this many residents, as in the prototype. */
+    private static final int RESIDENTS_PER_HOUSE = 5;
+    private static final int HOUSE_ATTEMPTS = 12;
+
+    public record Size(int width, int depth) {}
+    public record HouseType(Size size, int doorSide) {}
+
+    /** Block sizes of the templates the layout has to fit. */
+    public record Spec(int minPopulation, int maxPopulation, Size castle, int castleDoorSide,
+                       List<HouseType> houses, List<Size> trees, Size garden, List<Size> planters) {}
+
+    public record Cell(int x, int z) {}
+    /** A wall (or gate) segment on the given side of a boundary tile. */
+    public record WallPiece(Cell cell, int side, boolean gate) {}
+    /**
+     * A corner piece where two wall runs meet at grid vertex (x, z). The quadrant says which way
+     * the corner points (0 NW, 1 NE, 2 SE, 3 SW); inner corners are the concave ones.
+     */
+    public record Corner(int vertexX, int vertexZ, int quadrant, boolean inner) {}
+    public record Gate(Cell cell, Cell inside, int side) {}
+    /** A placed template: its top-left tile, which variant, its rotation, and its rotated size in tiles. */
+    public record Placement(Cell cell, int variant, int rotation, int widthTiles, int depthTiles) {}
+    public enum FillerKind { TREE, GARDEN, PLANTER }
+    public record Filler(Placement placement, FillerKind kind) {}
+
+    public record Layout(int grid, boolean[][] footprint, boolean[][] interior, List<Gate> gates,
+                         List<WallPiece> walls, List<Corner> corners, List<Cell> roads, Cell hub,
+                         Placement castle, List<Placement> houses, List<Filler> fillers) {}
+
+    private KingdomLayout() {}
+
+    public static int grid() { return GRID; }
+
+    /** Houses needed for this population. */
+    public static int housesFor(int population) {
+        return (int) Math.ceil(population / (double) RESIDENTS_PER_HOUSE);
+    }
+
+    /**
+     * Plans up to {@code attempts} footprints and returns the first that houses everyone, or
+     * else the one with the most houses. Returns null only if no footprint fit at all.
+     */
+    public static Layout planBest(Spec spec, int population, Random random, int attempts) {
+        Layout best = null;
+        for (int attempt = 0; attempt < attempts; attempt++) {
+            Layout layout = plan(spec, population, random);
+            if (layout == null) continue;
+            if (layout.houses.size() >= housesFor(population)) return layout;
+            if (best == null || layout.houses.size() > best.houses.size()) best = layout;
+        }
+        return best;
+    }
+
+    /** Plans one layout, or returns null when this random footprint cannot fit every part. */
+    public static Layout plan(Spec spec, int population, Random random) {
+        boolean[][] footprint = footprint(spec, population, random);
+        boolean[][] interior = erode(footprint);
+
+        List<Gate> gates = new ArrayList<>();
+        for (int side = 0; side < 4; side++) {
+            Gate gate = findGate(footprint, interior, side, random);
+            if (gate == null) return null;
+            gates.add(gate);
+        }
+
+        Cell hub = findHub(interior);
+        if (hub == null) return null;
+        Set<Cell> roads = new LinkedHashSet<>();
+        for (Gate gate : gates) {
+            List<Cell> path = findPath(interior, gate.inside, hub, Set.of(), random);
+            if (path == null) return null;
+            roads.add(gate.cell);
+            roads.addAll(path);
+        }
+
+        Placement castle = placeCastle(spec, interior, roads, hub, random);
+        if (castle == null) return null;
+        Set<Cell> castleCells = cells(castle);
+        List<Cell> branch = findPath(interior, hub, doorCell(castle, spec.castleDoorSide), castleCells, random);
+        if (branch == null) return null;
+        roads.addAll(branch);
+
+        List<Cell> roadList = List.copyOf(roads);
+        boolean[][] taken = new boolean[GRID][GRID];
+        for (Cell road : roadList) taken[road.z][road.x] = true;
+        for (Cell cell : castleCells) taken[cell.z][cell.x] = true;
+        List<Placement> houses = placeHouses(spec, population, interior, taken, roadList, random);
+        for (Placement house : houses) mark(taken, house);
+        List<Filler> fillers = placeFillers(spec, interior, taken, random);
+
+        List<WallPiece> walls = new ArrayList<>();
+        List<Corner> corners = new ArrayList<>();
+        traceWalls(footprint, gates, walls, corners);
+        return new Layout(GRID, footprint, interior, gates, walls, corners, roadList, hub, castle, houses, fillers);
+    }
+
+    // ---- Footprint ---------------------------------------------------------------------------
+
+    private static boolean[][] footprint(Spec spec, int population, Random random) {
+        int coarseGrid = GRID / COARSE;
+        double share = (population - spec.minPopulation) / (double) Math.max(1, spec.maxPopulation - spec.minPopulation);
+        int growth = (int) Math.round(Math.max(0.0, Math.min(1.0, share)) * COARSE_GROWTH);
+        // Leave two coarse cells clear on every side for the wall overhang and terrain levelling.
+        int maxSize = coarseGrid - 4;
+        int width = Math.min(maxSize, BASE_COARSE_SIZE + growth + random.nextInt(3) - 1);
+        int height = Math.min(maxSize, BASE_COARSE_SIZE + growth + random.nextInt(3) - 1);
+        int left = (coarseGrid - width) / 2;
+        int top = (coarseGrid - height) / 2;
+        double centerX = left + (width - 1) / 2.0;
+        double centerZ = top + (height - 1) / 2.0;
+        double radiusX = (width - 1) / 2.0;
+        double radiusZ = (height - 1) / 2.0;
+        // A superellipse: a rounded square whose edge wobbles gently so no two kingdoms match.
+        double curve = 3.0 + random.nextDouble() * 0.4;
+        double phase = random.nextDouble() * Math.PI * 2.0;
+
+        boolean[][] mask = new boolean[GRID][GRID];
+        for (int cz = top; cz < top + height; cz++) {
+            for (int cx = left; cx < left + width; cx++) {
+                double nx = (cx - centerX) / radiusX;
+                double nz = (cz - centerZ) / radiusZ;
+                double angle = Math.atan2(nz, nx);
+                double rounded = Math.pow(Math.pow(Math.abs(nx), curve) + Math.pow(Math.abs(nz), curve), 1.0 / curve);
+                double variation = 1.0 + 0.035 * Math.sin(angle * 3 + phase) + 0.025 * Math.sin(angle * 5 - phase);
+                if (rounded > variation) continue;
+                for (int dz = 0; dz < COARSE; dz++) for (int dx = 0; dx < COARSE; dx++) {
+                    mask[cz * COARSE + dz][cx * COARSE + dx] = true;
+                }
+            }
+        }
+        return mask;
+    }
+
+    /** Tiles whose eight neighbours are all in the footprint; every other footprint tile is wall. */
+    private static boolean[][] erode(boolean[][] footprint) {
+        boolean[][] inner = new boolean[GRID][GRID];
+        for (int z = 1; z < GRID - 1; z++) for (int x = 1; x < GRID - 1; x++) {
+            if (!footprint[z][x]) continue;
+            boolean surrounded = true;
+            for (int dz = -1; dz <= 1 && surrounded; dz++) for (int dx = -1; dx <= 1; dx++) {
+                if (!footprint[z + dz][x + dx]) { surrounded = false; break; }
+            }
+            inner[z][x] = surrounded;
+        }
+        return inner;
+    }
+
+    // ---- Gates, hub and roads ----------------------------------------------------------------
+
+    private static Gate findGate(boolean[][] footprint, boolean[][] interior, int side, Random random) {
+        int[] out = step(side);
+        List<Gate> candidates = new ArrayList<>();
+        for (int z = 1; z < GRID - 1; z++) for (int x = 1; x < GRID - 1; x++) {
+            if (!isBoundary(footprint, x, z, side)) continue;
+            int insideX = x - out[0], insideZ = z - out[1];
+            if (!interior[insideZ][insideX]) continue;
+            // Keep the gate on a straight stretch so no corner piece cuts into it.
+            boolean alongX = side == NORTH || side == SOUTH;
+            int ax = alongX ? 1 : 0, az = alongX ? 0 : 1;
+            if (!isBoundary(footprint, x - ax, z - az, side) || !isBoundary(footprint, x + ax, z + az, side)) continue;
+            candidates.add(new Gate(new Cell(x, z), new Cell(insideX, insideZ), side));
+        }
+        if (candidates.isEmpty()) return null;
+        // Like the prototype: sort by distance from the middle of the side, pick among the closest three.
+        double center = GRID / 2.0;
+        boolean alongX = side == NORTH || side == SOUTH;
+        candidates.sort((a, b) -> Double.compare(
+                Math.abs((alongX ? a.cell.x : a.cell.z) + 0.5 - center),
+                Math.abs((alongX ? b.cell.x : b.cell.z) + 0.5 - center)));
+        return candidates.get(random.nextInt(Math.min(3, candidates.size())));
+    }
+
+    /** The interior tile nearest the interior's centre of mass. */
+    private static Cell findHub(boolean[][] interior) {
+        long sumX = 0, sumZ = 0, count = 0;
+        for (int z = 0; z < GRID; z++) for (int x = 0; x < GRID; x++) {
+            if (interior[z][x]) { sumX += x; sumZ += z; count++; }
+        }
+        if (count == 0) return null;
+        int centerX = Math.round((float) sumX / count), centerZ = Math.round((float) sumZ / count);
+        Cell best = null;
+        int bestDistance = Integer.MAX_VALUE;
+        for (int z = 0; z < GRID; z++) for (int x = 0; x < GRID; x++) {
+            int distance = Math.abs(x - centerX) + Math.abs(z - centerZ);
+            if (interior[z][x] && distance < bestDistance) { best = new Cell(x, z); bestDistance = distance; }
+        }
+        return best;
+    }
+
+    /**
+     * An orthogonal road from start to goal over passable tiles, avoiding blocked ones (the goal
+     * may be blocked). Prefers one of the two single-bend routes, falling back to a search that
+     * winds around obstacles. Returns null if the goal cannot be reached.
+     */
+    static List<Cell> findPath(boolean[][] passable, Cell start, Cell goal, Set<Cell> blocked, Random random) {
+        List<List<Cell>> clean = new ArrayList<>();
+        for (boolean xFirst : new boolean[]{true, false}) {
+            List<Cell> path = oneBendPath(passable, start, goal, blocked, xFirst);
+            if (path != null) clean.add(path);
+        }
+        if (!clean.isEmpty()) return clean.get(random.nextInt(clean.size()));
+
+        Map<Cell, Cell> previous = new HashMap<>();
+        previous.put(start, null);
+        List<Cell> queue = new ArrayList<>(List.of(start));
+        for (int i = 0; i < queue.size() && !previous.containsKey(goal); i++) {
+            Cell current = queue.get(i);
+            List<int[]> directions = new ArrayList<>(List.of(step(0), step(1), step(2), step(3)));
+            Collections.shuffle(directions, random);
+            for (int[] d : directions) {
+                Cell next = new Cell(current.x + d[0], current.z + d[1]);
+                if (!inGrid(next.x, next.z) || previous.containsKey(next)) continue;
+                boolean isGoal = next.equals(goal);
+                if (!isGoal && (!passable[next.z][next.x] || blocked.contains(next))) continue;
+                previous.put(next, current);
+                queue.add(next);
+            }
+        }
+        if (!previous.containsKey(goal)) return null;
+        List<Cell> path = new ArrayList<>();
+        for (Cell cell = goal; cell != null; cell = previous.get(cell)) path.add(cell);
+        Collections.reverse(path);
+        return path;
+    }
+
+    private static List<Cell> oneBendPath(boolean[][] passable, Cell start, Cell goal, Set<Cell> blocked, boolean xFirst) {
+        List<Cell> path = new ArrayList<>(List.of(start));
+        int x = start.x, z = start.z;
+        for (int leg = 0; leg < 2; leg++) {
+            boolean moveX = (leg == 0) == xFirst;
+            int target = moveX ? goal.x : goal.z;
+            while ((moveX ? x : z) != target) {
+                if (moveX) x += Integer.signum(target - x); else z += Integer.signum(target - z);
+                Cell cell = new Cell(x, z);
+                boolean isGoal = cell.equals(goal);
+                if (!isGoal && (!inGrid(x, z) || !passable[z][x] || blocked.contains(cell))) return null;
+                path.add(cell);
+            }
+        }
+        return path;
+    }
+
+    // ---- Castle ------------------------------------------------------------------------------
+
+    private static Placement placeCastle(Spec spec, boolean[][] interior, Set<Cell> roads, Cell hub, Random random) {
+        List<Placement> candidates = new ArrayList<>();
+        for (int rotation = 0; rotation < 4; rotation++) {
+            int width = tiles(rotated(spec.castle, rotation).width);
+            int depth = tiles(rotated(spec.castle, rotation).depth);
+            for (int z = 0; z + depth <= GRID; z++) for (int x = 0; x + width <= GRID; x++) {
+                Placement castle = new Placement(new Cell(x, z), 0, rotation, width, depth);
+                if (!rectIsClear(interior, roads, x, z, width, depth)) continue;
+                Cell door = doorCell(castle, spec.castleDoorSide);
+                if (!inGrid(door.x, door.z) || !interior[door.z][door.x]) continue;
+                // The door must be the castle side that faces the hub.
+                int doorDistance = distance(door, hub);
+                boolean facesHub = true;
+                for (int side = 0; side < 4 && facesHub; side++) {
+                    if (distance(sideCell(castle, side), hub) < doorDistance) facesHub = false;
+                }
+                if (facesHub) candidates.add(castle);
+            }
+        }
+        return candidates.isEmpty() ? null : candidates.get(random.nextInt(candidates.size()));
+    }
+
+    private static boolean rectIsClear(boolean[][] interior, Set<Cell> roads, int x, int z, int width, int depth) {
+        for (int cz = z; cz < z + depth; cz++) for (int cx = x; cx < x + width; cx++) {
+            if (!inGrid(cx, cz) || !interior[cz][cx] || roads.contains(new Cell(cx, cz))) return false;
+        }
+        return true;
+    }
+
+    /** The tile just outside the middle of the template's door side, once rotated. */
+    static Cell doorCell(Placement placement, int unrotatedDoorSide) {
+        return sideCell(placement, (unrotatedDoorSide + placement.rotation) % 4);
+    }
+
+    private static Cell sideCell(Placement p, int side) {
+        return switch (side) {
+            case NORTH -> new Cell(p.cell.x + p.widthTiles / 2, p.cell.z - 1);
+            case EAST -> new Cell(p.cell.x + p.widthTiles, p.cell.z + p.depthTiles / 2);
+            case SOUTH -> new Cell(p.cell.x + p.widthTiles / 2, p.cell.z + p.depthTiles);
+            default -> new Cell(p.cell.x - 1, p.cell.z + p.depthTiles / 2);
+        };
+    }
+
+    // ---- Houses ------------------------------------------------------------------------------
+
+    private static List<Placement> placeHouses(Spec spec, int population, boolean[][] interior, boolean[][] taken,
+                                               List<Cell> roads, Random random) {
+        int wanted = housesFor(population);
+        // Every free lot, once per house variant, turned so its door faces the nearest road.
+        List<Placement> spots = new ArrayList<>();
+        for (int z = 0; z < GRID; z++) for (int x = 0; x < GRID; x++) {
+            for (int variant = 0; variant < spec.houses.size(); variant++) {
+                HouseType type = spec.houses.get(variant);
+                Placement best = null;
+                int bestDistance = Integer.MAX_VALUE;
+                for (int rotation = 0; rotation < 4; rotation++) {
+                    Size size = rotated(type.size, rotation);
+                    Placement house = new Placement(new Cell(x, z), variant, rotation, tiles(size.width), tiles(size.depth));
+                    if (!lotIsFree(interior, taken, house)) continue;
+                    int doorDistance = nearestRoad(doorCell(house, type.doorSide), roads);
+                    if (doorDistance < bestDistance || (doorDistance == bestDistance && random.nextBoolean())) {
+                        best = house;
+                        bestDistance = doorDistance;
+                    }
+                }
+                if (best != null) spots.add(best);
+            }
+        }
+
+        // Like the prototype, take lots greedily in a random order, keeping the fullest of several
+        // tries. Lots that hug the town edge go first so houses pack outward-in instead of leaving
+        // unusable slivers against the wall.
+        List<Placement> best = List.of();
+        for (int attempt = 0; attempt < HOUSE_ATTEMPTS && best.size() < wanted; attempt++) {
+            List<Placement> order = new ArrayList<>(spots);
+            Collections.shuffle(order, random);
+            if (attempt % 2 == 1) order.sort((a, b) -> Integer.compare(edgeDistance(interior, a), edgeDistance(interior, b)));
+            List<Placement> chosen = new ArrayList<>();
+            boolean[][] used = new boolean[GRID][GRID];
+            for (Placement spot : order) {
+                if (chosen.size() >= wanted) break;
+                if (touches(used, spot)) continue;
+                chosen.add(spot);
+                // Reserve the house plus a one-tile margin so the next house keeps its distance.
+                for (int z = spot.cell.z - 1; z <= spot.cell.z + spot.depthTiles; z++) {
+                    for (int x = spot.cell.x - 1; x <= spot.cell.x + spot.widthTiles; x++) {
+                        if (inGrid(x, z)) used[z][x] = true;
+                    }
+                }
+            }
+            if (chosen.size() > best.size()) best = chosen;
+        }
+        return best;
+    }
+
+    private static boolean touches(boolean[][] used, Placement p) {
+        for (int z = p.cell.z; z < p.cell.z + p.depthTiles; z++) {
+            for (int x = p.cell.x; x < p.cell.x + p.widthTiles; x++) if (used[z][x]) return true;
+        }
+        return false;
+    }
+
+    /** How many tiles the lot's nearest corner is from a non-interior tile (smaller = nearer the wall). */
+    private static int edgeDistance(boolean[][] interior, Placement p) {
+        int best = Integer.MAX_VALUE;
+        int[][] corners = {{p.cell.x, p.cell.z}, {p.cell.x + p.widthTiles - 1, p.cell.z},
+                {p.cell.x, p.cell.z + p.depthTiles - 1}, {p.cell.x + p.widthTiles - 1, p.cell.z + p.depthTiles - 1}};
+        for (int[] c : corners) {
+            for (int r = 1; r < GRID && r < best; r++) {
+                if (!at(interior, c[0] - r, c[1]) || !at(interior, c[0] + r, c[1])
+                        || !at(interior, c[0], c[1] - r) || !at(interior, c[0], c[1] + r)) { best = r; break; }
+            }
+        }
+        return best;
+    }
+
+    /** The house fits on interior tiles with a one-tile margin clear of roads, walls and the castle. */
+    private static boolean lotIsFree(boolean[][] interior, boolean[][] taken, Placement house) {
+        for (int z = house.cell.z; z < house.cell.z + house.depthTiles; z++) {
+            for (int x = house.cell.x; x < house.cell.x + house.widthTiles; x++) {
+                if (!inGrid(x, z) || !interior[z][x]) return false;
+            }
+        }
+        for (int z = house.cell.z - 1; z <= house.cell.z + house.depthTiles; z++) {
+            for (int x = house.cell.x - 1; x <= house.cell.x + house.widthTiles; x++) {
+                if (!inGrid(x, z) || !interior[z][x] || taken[z][x]) return false;
+            }
+        }
+        return true;
+    }
+
+    private static int nearestRoad(Cell door, List<Cell> roads) {
+        int nearest = Integer.MAX_VALUE;
+        for (Cell road : roads) nearest = Math.min(nearest, distance(door, road));
+        return nearest;
+    }
+
+    // ---- Gardens, trees and planters -----------------------------------------------------------
+
+    private static List<Filler> placeFillers(Spec spec, boolean[][] interior, boolean[][] taken, Random random) {
+        List<Filler> placed = new ArrayList<>();
+        List<Cell> positions = new ArrayList<>();
+        for (int z = 0; z < GRID; z++) for (int x = 0; x < GRID; x++) positions.add(new Cell(x, z));
+
+        // Trees first, spread apart, favouring the small template that fits more lots.
+        if (!spec.trees.isEmpty()) {
+            int free = 0;
+            for (int z = 0; z < GRID; z++) for (int x = 0; x < GRID; x++) if (interior[z][x] && !taken[z][x]) free++;
+            int target = Math.min(16, Math.max(4, free / 35));
+            List<Integer> weighted = new ArrayList<>();
+            for (int i = 0; i < spec.trees.size(); i++) {
+                Size size = spec.trees.get(i);
+                int weight = size.width * size.depth <= 80 ? 3 : 1;
+                for (int w = 0; w < weight; w++) weighted.add(i);
+            }
+            for (int pass = 0; pass < 4 && placed.size() < target; pass++) {
+                Collections.shuffle(positions, random);
+                for (Cell cell : positions) {
+                    if (placed.size() >= target) break;
+                    int variant = weighted.get(random.nextInt(weighted.size()));
+                    int rotation = random.nextBoolean() ? 0 : 1;
+                    Placement tree = fit(spec.trees.get(variant), variant, rotation, cell, interior, taken);
+                    if (tree == null || tooCloseToTree(tree, placed)) continue;
+                    placed.add(new Filler(tree, FillerKind.TREE));
+                    mark(taken, tree);
+                }
+            }
+        }
+
+        if (spec.garden != null) {
+            Collections.shuffle(positions, random);
+            for (Cell cell : positions) {
+                if (random.nextInt(4) != 0) continue;
+                Placement garden = fit(spec.garden, 0, 0, cell, interior, taken);
+                if (garden == null) continue;
+                placed.add(new Filler(garden, FillerKind.GARDEN));
+                mark(taken, garden);
+            }
+        }
+
+        if (!spec.planters.isEmpty()) {
+            Collections.shuffle(positions, random);
+            for (Cell cell : positions) {
+                int variant = random.nextInt(spec.planters.size());
+                int first = random.nextInt(2);
+                for (int r = 0; r < 2; r++) {
+                    Placement planter = fit(spec.planters.get(variant), variant, (first + r) % 2, cell, interior, taken);
+                    if (planter == null) continue;
+                    placed.add(new Filler(planter, FillerKind.PLANTER));
+                    mark(taken, planter);
+                    break;
+                }
+            }
+        }
+        return placed;
+    }
+
+    private static Placement fit(Size size, int variant, int rotation, Cell cell, boolean[][] interior, boolean[][] taken) {
+        Size turned = rotated(size, rotation);
+        Placement placement = new Placement(cell, variant, rotation, tiles(turned.width), tiles(turned.depth));
+        for (int z = cell.z; z < cell.z + placement.depthTiles; z++) {
+            for (int x = cell.x; x < cell.x + placement.widthTiles; x++) {
+                if (!inGrid(x, z) || !interior[z][x] || taken[z][x]) return null;
+            }
+        }
+        return placement;
+    }
+
+    private static boolean tooCloseToTree(Placement tree, List<Filler> placed) {
+        for (Filler other : placed) {
+            if (other.kind != FillerKind.TREE) continue;
+            Placement p = other.placement;
+            int dx = Math.abs(tree.cell.x + tree.widthTiles / 2 - (p.cell.x + p.widthTiles / 2));
+            int dz = Math.abs(tree.cell.z + tree.depthTiles / 2 - (p.cell.z + p.depthTiles / 2));
+            if (dx + dz < 7) return true;
+        }
+        return false;
+    }
+
+    // ---- Walls -------------------------------------------------------------------------------
+
+    private record Edge(int startX, int startZ, int endX, int endZ, int travel, Cell cell, int side) {}
+
+    /**
+     * Walks the footprint outline clockwise. Every boundary edge gets a wall piece (a gate where
+     * one was chosen), and every change of direction gets a corner piece.
+     */
+    private static void traceWalls(boolean[][] footprint, List<Gate> gates, List<WallPiece> walls, List<Corner> corners) {
+        // Travel directions: 0 east, 1 south, 2 west, 3 north (the outside is on the left).
+        List<Edge> edges = new ArrayList<>();
+        for (int z = 0; z < GRID; z++) for (int x = 0; x < GRID; x++) {
+            if (!footprint[z][x]) continue;
+            Cell cell = new Cell(x, z);
+            if (!at(footprint, x, z - 1)) edges.add(new Edge(x, z, x + 1, z, 0, cell, NORTH));
+            if (!at(footprint, x + 1, z)) edges.add(new Edge(x + 1, z, x + 1, z + 1, 1, cell, EAST));
+            if (!at(footprint, x, z + 1)) edges.add(new Edge(x + 1, z + 1, x, z + 1, 2, cell, SOUTH));
+            if (!at(footprint, x - 1, z)) edges.add(new Edge(x, z + 1, x, z, 3, cell, WEST));
+        }
+        Set<Cell> gateCells = new HashSet<>();
+        Map<Cell, Integer> gateSides = new HashMap<>();
+        for (Gate gate : gates) { gateCells.add(gate.cell); gateSides.put(gate.cell, gate.side); }
+        for (Edge edge : edges) {
+            boolean gate = gateCells.contains(edge.cell) && gateSides.get(edge.cell) == edge.side;
+            walls.add(new WallPiece(edge.cell, edge.side, gate));
+        }
+
+        Map<Long, List<Edge>> outgoing = new HashMap<>();
+        for (Edge edge : edges) outgoing.computeIfAbsent(vertexKey(edge.startX, edge.startZ), k -> new ArrayList<>()).add(edge);
+        Set<Edge> unused = new LinkedHashSet<>(edges);
+        while (!unused.isEmpty()) {
+            Edge first = unused.iterator().next();
+            List<Edge> loop = new ArrayList<>();
+            Edge current = first;
+            while (current != null && unused.remove(current)) {
+                loop.add(current);
+                if (current.endX == first.startX && current.endZ == first.startZ) break;
+                // Where two loops touch at a vertex, prefer turning right, then straight, as the prototype does.
+                Edge next = null;
+                int bestRank = Integer.MAX_VALUE;
+                for (Edge choice : outgoing.getOrDefault(vertexKey(current.endX, current.endZ), List.of())) {
+                    if (!unused.contains(choice)) continue;
+                    int turn = (choice.travel - current.travel + 4) % 4;
+                    int rank = turn == 1 ? 0 : turn == 0 ? 1 : turn == 3 ? 2 : 3;
+                    if (rank < bestRank) { bestRank = rank; next = choice; }
+                }
+                current = next;
+            }
+            for (int i = 0; i < loop.size(); i++) {
+                Edge edge = loop.get(i);
+                Edge next = loop.get((i + 1) % loop.size());
+                int turn = (next.travel - edge.travel + 4) % 4;
+                if (turn == 0 || turn == 2) continue;
+                corners.add(new Corner(edge.endX, edge.endZ, cornerQuadrant(edge.travel, next.travel), turn == 3));
+            }
+        }
+    }
+
+    /** Which way a corner points: 0 NW, 1 NE, 2 SE, 3 SW, for both right (outer) and left (inner) turns. */
+    private static int cornerQuadrant(int incoming, int outgoing) {
+        // Right turns: east->south NE, south->west SE, west->north SW, north->east NW.
+        // Left turns point into the notch: east->north NW, north->west SW, west->south SE, south->east NE.
+        int key = incoming * 4 + outgoing;
+        return switch (key) {
+            case 0 * 4 + 1, 1 * 4 + 0 -> 1;
+            case 1 * 4 + 2, 2 * 4 + 1 -> 2;
+            case 2 * 4 + 3, 3 * 4 + 2 -> 3;
+            default -> 0;
+        };
+    }
+
+    // ---- Small helpers -----------------------------------------------------------------------
+
+    /** Grid step pointing out of the given side. */
+    private static int[] step(int side) {
+        return switch (side) {
+            case NORTH -> new int[]{0, -1};
+            case EAST -> new int[]{1, 0};
+            case SOUTH -> new int[]{0, 1};
+            default -> new int[]{-1, 0};
+        };
+    }
+
+    private static boolean isBoundary(boolean[][] footprint, int x, int z, int side) {
+        int[] out = step(side);
+        return at(footprint, x, z) && !at(footprint, x + out[0], z + out[1]);
+    }
+
+    static Size rotated(Size size, int rotation) {
+        return rotation % 2 == 0 ? size : new Size(size.depth, size.width);
+    }
+
+    static int tiles(int blocks) { return (blocks + TILE - 1) / TILE; }
+
+    private static Set<Cell> cells(Placement p) {
+        Set<Cell> cells = new HashSet<>();
+        for (int z = p.cell.z; z < p.cell.z + p.depthTiles; z++) {
+            for (int x = p.cell.x; x < p.cell.x + p.widthTiles; x++) cells.add(new Cell(x, z));
+        }
+        return cells;
+    }
+
+    private static void mark(boolean[][] grid, Placement p) {
+        for (Cell cell : cells(p)) if (inGrid(cell.x, cell.z)) grid[cell.z][cell.x] = true;
+    }
+
+    private static int distance(Cell a, Cell b) { return Math.abs(a.x - b.x) + Math.abs(a.z - b.z); }
+    private static long vertexKey(int x, int z) { return ((long) x << 32) | (z & 0xffffffffL); }
+    private static boolean at(boolean[][] mask, int x, int z) { return inGrid(x, z) && mask[z][x]; }
+    private static boolean inGrid(int x, int z) { return x >= 0 && z >= 0 && x < GRID && z < GRID; }
+}

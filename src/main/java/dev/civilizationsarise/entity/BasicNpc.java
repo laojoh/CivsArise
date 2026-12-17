@@ -343,10 +343,17 @@ public final class BasicNpc extends TamableAnimal {
             this.npc = npc;
             this.setFlags(EnumSet.of(Flag.MOVE));
         }
+        private int timeToRepath;
+
         private LivingEntity owner() { return this.npc.getOwner(); }
         // This goal stays active even at the destination to keep random strolling from restarting.
         @Override public boolean canUse() { return this.npc.formationMode; }
         @Override public boolean canContinueToUse() { return this.npc.formationMode; }
+        // Vanilla ticks most goals only every other tick, on even or odd ticks depending on the
+        // entity id. Checking tickCount % 10 then never fired for odd-id NPCs, so about half of
+        // them never moved. Tick every time and count our own re-path delay instead.
+        @Override public boolean requiresUpdateEveryTick() { return true; }
+        @Override public void start() { this.timeToRepath = 0; }
         @Override public void tick() {
             LivingEntity owner = this.owner();
             if (owner == null || this.npc.isOrderedToSit()) {
@@ -359,7 +366,8 @@ public final class BasicNpc extends TamableAnimal {
             double dz = this.npc.getZ() - targetZ;
             if (dx * dx + dz * dz <= 2.25) {
                 this.npc.getNavigation().stop();
-            } else if (this.npc.tickCount % 10 == 0) {
+            } else if (--this.timeToRepath <= 0) {
+                this.timeToRepath = 10;
                 this.npc.getNavigation().moveTo(targetX, owner.getY(), targetZ, 1.1);
             }
         }
