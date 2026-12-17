@@ -45,6 +45,14 @@ public final class KingdomLayout {
     /** One house per this many residents, as in the prototype. */
     private static final int RESIDENTS_PER_HOUSE = 5;
     private static final int HOUSE_ATTEMPTS = 12;
+    /** Trees up to this many square blocks across (t7tree2, 7x8) count as small. */
+    private static final int SMALL_TREE_AREA = 80;
+    /** One tree per this many free tiles left after houses: few big trees, many small ones. */
+    private static final int FREE_TILES_PER_BIG_TREE = 250;
+    private static final int FREE_TILES_PER_SMALL_TREE = 28;
+    /** Minimum centre-to-centre spacing between trees, in tiles (taxicab). */
+    private static final int BIG_TREE_SPACING = 7;
+    private static final int SMALL_TREE_SPACING = 5;
 
     public record Size(int width, int depth) {}
     public record HouseType(Size size, int doorSide) {}
@@ -430,30 +438,17 @@ public final class KingdomLayout {
         List<Cell> positions = new ArrayList<>();
         for (int z = 0; z < GRID; z++) for (int x = 0; x < GRID; x++) positions.add(new Cell(x, z));
 
-        // Trees first, spread apart, favouring the small template that fits more lots.
-        if (!spec.trees.isEmpty()) {
-            int free = 0;
-            for (int z = 0; z < GRID; z++) for (int x = 0; x < GRID; x++) if (interior[z][x] && !taken[z][x]) free++;
-            int target = Math.min(16, Math.max(4, free / 35));
-            List<Integer> weighted = new ArrayList<>();
-            for (int i = 0; i < spec.trees.size(); i++) {
-                Size size = spec.trees.get(i);
-                int weight = size.width * size.depth <= 80 ? 3 : 1;
-                for (int w = 0; w < weight; w++) weighted.add(i);
-            }
-            for (int pass = 0; pass < 4 && placed.size() < target; pass++) {
-                Collections.shuffle(positions, random);
-                for (Cell cell : positions) {
-                    if (placed.size() >= target) break;
-                    int variant = weighted.get(random.nextInt(weighted.size()));
-                    int rotation = random.nextBoolean() ? 0 : 1;
-                    Placement tree = fit(spec.trees.get(variant), variant, rotation, cell, interior, taken);
-                    if (tree == null || tooCloseToTree(tree, placed)) continue;
-                    placed.add(new Filler(tree, FillerKind.TREE));
-                    mark(taken, tree);
-                }
-            }
+        // Order matters: each kind can only use lots the ones before it left. Big trees go in first
+        // and widely spaced, then gardens, then many small trees (t7tree2), then planters.
+        int free = 0;
+        for (int z = 0; z < GRID; z++) for (int x = 0; x < GRID; x++) if (interior[z][x] && !taken[z][x]) free++;
+        List<Integer> big = new ArrayList<>(), small = new ArrayList<>();
+        for (int i = 0; i < spec.trees.size(); i++) {
+            Size size = spec.trees.get(i);
+            (size.width * size.depth <= SMALL_TREE_AREA ? small : big).add(i);
         }
+        placeTrees(spec, big, Math.max(2, free / FREE_TILES_PER_BIG_TREE), BIG_TREE_SPACING,
+                interior, taken, positions, placed, random);
 
         if (spec.garden != null) {
             Collections.shuffle(positions, random);
@@ -465,6 +460,9 @@ public final class KingdomLayout {
                 mark(taken, garden);
             }
         }
+
+        placeTrees(spec, small, Math.max(8, free / FREE_TILES_PER_SMALL_TREE), SMALL_TREE_SPACING,
+                interior, taken, positions, placed, random);
 
         if (!spec.planters.isEmpty()) {
             Collections.shuffle(positions, random);
@@ -494,13 +492,32 @@ public final class KingdomLayout {
         return placement;
     }
 
-    private static boolean tooCloseToTree(Placement tree, List<Filler> placed) {
+    /** Places up to target trees from the given variants, at least spacing tiles (centre to centre) from any tree. */
+    private static void placeTrees(Spec spec, List<Integer> variants, int target, int spacing, boolean[][] interior,
+                                   boolean[][] taken, List<Cell> positions, List<Filler> placed, Random random) {
+        if (variants.isEmpty()) return;
+        int count = 0;
+        for (int pass = 0; pass < 4 && count < target; pass++) {
+            Collections.shuffle(positions, random);
+            for (Cell cell : positions) {
+                if (count >= target) break;
+                int variant = variants.get(random.nextInt(variants.size()));
+                Placement tree = fit(spec.trees.get(variant), variant, random.nextInt(2), cell, interior, taken);
+                if (tree == null || tooCloseToTree(tree, placed, spacing)) continue;
+                placed.add(new Filler(tree, FillerKind.TREE));
+                mark(taken, tree);
+                count++;
+            }
+        }
+    }
+
+    private static boolean tooCloseToTree(Placement tree, List<Filler> placed, int spacing) {
         for (Filler other : placed) {
             if (other.kind != FillerKind.TREE) continue;
             Placement p = other.placement;
             int dx = Math.abs(tree.cell.x + tree.widthTiles / 2 - (p.cell.x + p.widthTiles / 2));
             int dz = Math.abs(tree.cell.z + tree.depthTiles / 2 - (p.cell.z + p.depthTiles / 2));
-            if (dx + dz < 7) return true;
+            if (dx + dz < spacing) return true;
         }
         return false;
     }
