@@ -16,11 +16,9 @@ import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemp
 import net.minecraft.world.level.block.Rotation;
 
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -36,11 +34,6 @@ public final class KingdomGenerator {
     private static final int CASTLE_WIDTH = 17;
     private static final int CASTLE_DEPTH = 13;
     private static final int HOUSE_CLEARANCE_BLOCKS = 2;
-    /** t7wall and t7wallgate are 7 blocks thick (5 long); t7wallcorner is 7 by 7. */
-    private static final int WALL_THICKNESS = 7;
-    /** Tiles around the footprint that the walls and corners cover: ceil(WALL_THICKNESS / TILE). */
-    private static final int WALL_MARGIN_TILES = (WALL_THICKNESS + TILE - 1) / TILE;
-    private static final int PLAN_ATTEMPTS = 8;
 
     private static final ResourceLocation CASTLE = structure("t7castlev1");
     private static final ResourceLocation HOUSE_1 = structure("t7housev1");
@@ -83,64 +76,22 @@ public final class KingdomGenerator {
                 || corner.isEmpty() || gate.isEmpty() || road.isEmpty()) return Optional.empty();
 
         RandomSource random = RandomSource.create(level.getSeed() ^ center.asLong() ^ level.random.nextLong());
-        // Layout planning only touches the grid, so a failed attempt (no castle site, a gate that
-        // cannot reach the castle) is retried with a fresh footprint before anything is built.
-        Plan plan = null;
-        for (int attempt = 0; attempt < PLAN_ATTEMPTS && plan == null; attempt++) {
-            plan = planLayout(population, garden, planters, trees, random);
-        }
-        if (plan == null) return Optional.empty();
-
-        TerrainLevel terrain = chooseTerrainLevel(level, center, plan.footprint);
-        BlockPos cityCenter = new BlockPos(center.getX(), terrain.y, center.getZ());
-        // The walls stand just outside the footprint, so level a ring around it for them as well.
-        flattenFootprint(level, cityCenter, dilate(plan.footprint, WALL_MARGIN_TILES), terrain.surface);
-
-        for (Cell roadCell : plan.roads) {
-            placeTile(level, road.get(), gridWorld(cityCenter, roadCell), Rotation.NONE, random);
-        }
-        // Corner templates are placed last so their clean blocks replace any wall-junction overlap.
-        List<CornerPlacement> corners = placeWalls(
-                level, cityCenter, plan.footprint, plan.gates, wall.get(), gate.get(), random);
-        placeTile(level, castle.get(), gridWorld(cityCenter, plan.castleCell), Rotation.NONE, random);
-        for (HouseSite house : plan.houses) {
-            StructureTemplate chosen = house.variant == 0 ? house1.get() : house2.get();
-            placeTile(level, chosen, gridWorld(cityCenter, house.cell).offset(house.offsetX, 0, house.offsetZ),
-                    house.rotation, random);
-        }
-        for (FillerSite filler : plan.fillers) {
-            placeTile(level, filler.template, gridWorld(cityCenter, filler.cell), filler.rotation, random);
-        }
-        bonemealGrass(level, cityCenter, plan.footprint);
-        for (CornerPlacement cornerPlacement : corners) {
-            clearTemplateVolume(level, corner.get(), cornerPlacement.target, cornerPlacement.rotation);
-            placeTile(level, corner.get(), cornerPlacement.target, cornerPlacement.rotation, random);
-        }
-        return Optional.of(new Result(population, plan.houses.size(), cityCenter, plan.roads.size()));
-    }
-
-    /** Plans the whole kingdom on the tile grid, or returns null if this footprint cannot fit it. */
-    private static Plan planLayout(int population, StructureTemplate garden, List<StructureTemplate> planters,
-                                   List<StructureTemplate> trees, RandomSource random) {
         boolean[][] footprint = createFootprint(random);
         boolean[][] interior = erode(footprint);
-        List<GateSite> gates = findGates(footprint, interior, random);
-        if (gates.size() != 4) return null;
+        List<Cell> roads = new ArrayList<>();
+        List<GateSite> gates = findGates(footprint, interior);
+        if (gates.size() != 4) return Optional.empty();
 
         boolean[][] blocked = new boolean[GRID][GRID];
         markFootprintBoundary(blocked, footprint);
         // Pick a safe off-center castle site first so roads and buildings can plan around it.
         Cell castleCell = chooseCastleSite(interior, blocked, gates, random);
-        if (castleCell == null) return null;
+        if (castleCell == null) return Optional.empty();
         Cell hub = new Cell(castleCell.x + CASTLE_WIDTH / 2, castleCell.z + CASTLE_DEPTH);
         markRect(blocked, castleCell, CASTLE_WIDTH, CASTLE_DEPTH, true);
-        Set<Cell> roads = new LinkedHashSet<>();
         for (GateSite site : gates) {
-            List<Cell> path = findOrthogonalPath(interior, blocked, site.inside, hub);
-            // Every gate must connect to the castle; otherwise try another layout.
-            if (path == null) return null;
             roads.add(site.cell);
-            roads.addAll(path);
+            roads.addAll(findOrthogonalPath(interior, blocked, site.inside, hub));
         }
         for (Cell roadCell : roads) blocked[roadCell.z][roadCell.x] = true;
 
@@ -154,11 +105,39 @@ public final class KingdomGenerator {
 
         // Aim for roughly one home per three residents, then pack them into every usable lot.
         int desiredHouses = (int) Math.ceil(population / 3.0);
-        List<Cell> roadList = List.copyOf(roads);
-        List<HouseSite> houses = chooseHouses(interior, blocked, roadList, desiredHouses, random);
+        List<HouseSite> houses = chooseHouses(interior, blocked, distinct(roads), desiredHouses, random);
         for (HouseSite house : houses) markRect(blocked, house.cell, house.width, house.depth, true);
+
+        TerrainLevel terrain = chooseTerrainLevel(level, center, footprint);
+        BlockPos cityCenter = new BlockPos(center.getX(), terrain.y, center.getZ());
+        flattenFootprint(level, cityCenter, footprint, terrain.surface);
+
+        for (Cell roadCell : distinct(roads)) {
+            placeTile(level, road.get(), gridWorld(cityCenter, roadCell), Rotation.NONE, random);
+        }
+        // Corner templates are placed last so their clean blocks replace any wall-junction overlap.
+        List<CornerPlacement> corners = placeWalls(
+                level, cityCenter, footprint, gates, wall.get(), corner.get(), gate.get(), random);
+        // Reserve their bounds before trees, gardens, and planters fill the remaining open lots.
+        for (CornerPlacement cornerPlacement : corners) {
+            markTemplateFootprint(blocked, cityCenter, corner.get(), cornerPlacement.target, cornerPlacement.rotation);
+        }
         List<FillerSite> fillers = chooseFillers(interior, blocked, garden, planters, trees, random);
-        return new Plan(footprint, gates, castleCell, roadList, houses, fillers);
+        placeTile(level, castle.get(), gridWorld(cityCenter, castleCell), Rotation.NONE, random);
+        for (HouseSite house : houses) {
+            StructureTemplate chosen = house.variant == 0 ? house1.get() : house2.get();
+            placeTile(level, chosen, gridWorld(cityCenter, house.cell).offset(house.offsetX, 0, house.offsetZ),
+                    house.rotation, random);
+        }
+        for (FillerSite filler : fillers) {
+            placeTile(level, filler.template, gridWorld(cityCenter, filler.cell), filler.rotation, random);
+        }
+        bonemealGrass(level, cityCenter, footprint);
+        for (CornerPlacement cornerPlacement : corners) {
+            clearTemplateVolume(level, corner.get(), cornerPlacement.target, cornerPlacement.rotation);
+            placeTile(level, corner.get(), cornerPlacement.target, cornerPlacement.rotation, random);
+        }
+        return Optional.of(new Result(population, houses.size(), cityCenter, distinct(roads).size()));
     }
 
     private static TerrainLevel chooseTerrainLevel(ServerLevel level, BlockPos center, boolean[][] footprint) {
@@ -177,7 +156,6 @@ public final class KingdomGenerator {
         return new TerrainLevel(median.y, median.surface);
     }
 
-    /** Levels every tile in the mask to the kingdom's ground height. */
     private static void flattenFootprint(ServerLevel level, BlockPos center, boolean[][] footprint, BlockState surface) {
         int groundY = center.getY() - 1;
         for (int z = 0; z < GRID; z++) for (int x = 0; x < GRID; x++) {
@@ -198,18 +176,6 @@ public final class KingdomGenerator {
                 level.setBlock(new BlockPos(worldX, groundY, worldZ), surface, 2);
             }
         }
-    }
-
-    /** Grows the mask outward by radius tiles in every direction, diagonals included. */
-    private static boolean[][] dilate(boolean[][] mask, int radius) {
-        boolean[][] grown = new boolean[GRID][GRID];
-        for (int z = 0; z < GRID; z++) for (int x = 0; x < GRID; x++) {
-            if (!mask[z][x]) continue;
-            for (int dz = -radius; dz <= radius; dz++) for (int dx = -radius; dx <= radius; dx++) {
-                if (inGrid(x + dx, z + dz)) grown[z + dz][x + dx] = true;
-            }
-        }
-        return grown;
     }
 
     private static void bonemealGrass(ServerLevel level, BlockPos center, boolean[][] footprint) {
@@ -253,13 +219,6 @@ public final class KingdomGenerator {
         for (int z = 3; z <= GRID - CASTLE_DEPTH - 3; z++) {
             for (int x = 3; x <= GRID - CASTLE_WIDTH - 3; x++) {
                 if (!rectIsFree(interior, blocked, x, z, CASTLE_WIDTH, CASTLE_DEPTH)) continue;
-                // The castle (plus a one-tile margin) must not cover the cell just inside a gate,
-                // or that gate's road starts inside the castle and never reaches the hub.
-                int left = x, top = z;
-                boolean coversGate = gates.stream().anyMatch(g ->
-                        g.inside.x >= left - 1 && g.inside.x <= left + CASTLE_WIDTH
-                                && g.inside.z >= top - 1 && g.inside.z <= top + CASTLE_DEPTH);
-                if (coversGate) continue;
 
                 Cell hub = new Cell(x + CASTLE_WIDTH / 2, z + CASTLE_DEPTH);
                 if (!at(interior, hub.x, hub.z) || blocked[hub.z][hub.x]) continue;
@@ -291,7 +250,7 @@ public final class KingdomGenerator {
         return inner;
     }
 
-    private static List<GateSite> findGates(boolean[][] footprint, boolean[][] interior, RandomSource random) {
+    private static List<GateSite> findGates(boolean[][] footprint, boolean[][] interior) {
         List<GateSite> result = new ArrayList<>();
         for (Direction direction : Direction.values()) {
             List<GateSite> candidates = new ArrayList<>();
@@ -304,13 +263,8 @@ public final class KingdomGenerator {
                     candidates.add(new GateSite(new Cell(x, z), new Cell(ix, iz), direction));
                 }
             }
-            if (candidates.isEmpty()) continue;
-            // Center each gate on its side: pick among the candidates nearest the kingdom center.
-            // (Corner notches also produce candidates facing this way, but they sit farther out.)
-            int nearest = candidates.stream().mapToInt(g -> distanceToCenter(g.cell)).min().getAsInt();
-            List<GateSite> central = candidates.stream()
-                    .filter(g -> distanceToCenter(g.cell) <= nearest + 2).toList();
-            result.add(central.get(random.nextInt(central.size())));
+            candidates.sort((a, b) -> Integer.compare(distanceToCenter(a.cell), distanceToCenter(b.cell)));
+            if (!candidates.isEmpty()) result.add(candidates.get(randomMiddle(candidates.size())));
         }
         return result;
     }
@@ -335,6 +289,7 @@ public final class KingdomGenerator {
         };
     }
 
+    private static int randomMiddle(int size) { return Math.min(size - 1, Math.max(0, size / 2)); }
     private static int distanceToCenter(Cell cell) { return Math.abs(cell.x - CENTER) + Math.abs(cell.z - CENTER); }
 
     private static List<Cell> findOrthogonalPath(boolean[][] interior, boolean[][] blocked, Cell start, Cell goal) {
@@ -355,14 +310,14 @@ public final class KingdomGenerator {
                 queue.add(next);
             }
         }
-        if (!visited[goal.z][goal.x]) return null;
+        if (!visited[goal.z][goal.x]) return List.of(start);
         List<Cell> path = new ArrayList<>();
         for (Cell current = goal; current != null; current = previous[current.z][current.x]) path.add(current);
         Collections.reverse(path);
         return path;
     }
 
-    private static void addRoad(Collection<Cell> roads, boolean[][] blocked, boolean[][] interior, int x, int z) {
+    private static void addRoad(List<Cell> roads, boolean[][] blocked, boolean[][] interior, int x, int z) {
         if (inGrid(x, z) && interior[z][x] && !blocked[z][x]) {
             roads.add(new Cell(x, z));
             blocked[z][x] = true;
@@ -624,7 +579,8 @@ public final class KingdomGenerator {
 
     private static List<CornerPlacement> placeWalls(ServerLevel level, BlockPos center, boolean[][] footprint,
                                                     List<GateSite> gates, StructureTemplate wall,
-                                                    StructureTemplate gate, RandomSource random) {
+                                                    StructureTemplate corner, StructureTemplate gate,
+                                                    RandomSource random) {
         List<CornerPlacement> corners = new ArrayList<>();
         List<BoundaryEdge> edges = traceBoundary(footprint);
         Map<Vertex, List<BoundaryEdge>> outgoing = new HashMap<>();
@@ -654,18 +610,17 @@ public final class KingdomGenerator {
             for (int i = 0; i < loop.size(); i++) {
                 BoundaryEdge edge = loop.get(i);
                 BoundaryEdge next = loop.get((i + 1) % loop.size());
-                Rotation quadrant = cornerRotation(edge.direction, next.direction);
-                if (quadrant != null) {
-                    // A left turn on this clockwise loop is a concave (inside) corner.
+                Rotation outwardCorner = cornerRotation(edge.direction, next.direction);
+                if (outwardCorner != null) {
                     int turn = (next.direction.ordinal() - edge.direction.ordinal() + 4) % 4;
                     boolean innerCorner = turn == 3;
-                    // Convex and concave corners both sit in the square where the two wall runs
-                    // overlap, which is the quadrant cornerRotation names. A concave corner is
-                    // turned around so its open walkway sides join the two walls running into it
-                    // and its solid parapet faces the town.
-                    Rotation facing = innerCorner ? rotate180(quadrant) : quadrant;
+                    Rotation facing = innerCorner ? rotate180(outwardCorner) : outwardCorner;
+                    BlockPos target = innerCorner
+                            ? innerCornerPosition(center, edge.end, facing)
+                            : outsideCornerPosition(center, edge.end, outwardCorner);
+                    Rotation cornerFacing = innerCorner ? facing : outwardCorner;
                     // Defer concave and convex corners so both use the same clear-and-place pass.
-                    corners.add(new CornerPlacement(cornerPosition(center, edge.end, quadrant), facing));
+                    corners.add(new CornerPlacement(target, cornerFacing));
                 }
             }
         }
@@ -713,26 +668,37 @@ public final class KingdomGenerator {
         BlockPos tile = gridWorld(center, cell);
         return switch (outward) {
             // Both wall and gate templates share the same seven-by-five footprint; the thickness stays outside.
-            case NORTH -> tile.offset(0, 0, -WALL_THICKNESS);
+            case NORTH -> tile.offset(0, 0, -7);
             case EAST -> tile.offset(TILE, 0, 0);
             case SOUTH -> tile.offset(0, 0, TILE);
-            case WEST -> tile.offset(-WALL_THICKNESS, 0, 0);
+            case WEST -> tile.offset(-7, 0, 0);
         };
     }
 
-    /**
-     * Returns the bounding-box minimum of the corner square that touches the vertex on its
-     * quadrant side (NONE = north-west, then clockwise). That square is exactly where the
-     * two {@link #WALL_THICKNESS}-thick wall runs meeting at the vertex overlap.
-     */
-    private static BlockPos cornerPosition(BlockPos center, Vertex vertex, Rotation quadrant) {
+    /** Places each corner's six-by-six template one extra block into its exterior quadrant. */
+    private static BlockPos outsideCornerPosition(BlockPos center, Vertex vertex, Rotation rotation) {
         BlockPos point = vertexWorld(center, vertex);
-        return switch (quadrant) {
-            case NONE -> point.offset(-WALL_THICKNESS, 0, -WALL_THICKNESS); // NW
-            case CLOCKWISE_90 -> point.offset(0, 0, -WALL_THICKNESS); // NE
+        return switch (rotation) {
+            case NONE -> point.offset(-(TILE + 1), 0, -(TILE + 1)); // NW
+            case CLOCKWISE_90 -> point.offset(0, 0, -(TILE + 1)); // NE
             case CLOCKWISE_180 -> point; // SE
-            case COUNTERCLOCKWISE_90 -> point.offset(-WALL_THICKNESS, 0, 0); // SW
+            case COUNTERCLOCKWISE_90 -> point.offset(-(TILE + 1), 0, 0); // SW
         };
+    }
+
+    private static BlockPos innerCornerPosition(BlockPos center, Vertex vertex, Rotation rotation) {
+        BlockPos point = vertexWorld(center, vertex);
+        int xOffset;
+        int zOffset;
+        // The rotation selects the diagonal quadrant; move one block farther along that diagonal.
+        switch (rotation) {
+            case NONE -> { xOffset = -(2 * TILE + 2); zOffset = -(2 * TILE + 2); } // NW
+            case CLOCKWISE_90 -> { xOffset = TILE + 1; zOffset = -(2 * TILE + 2); } // NE
+            case CLOCKWISE_180 -> { xOffset = TILE + 1; zOffset = TILE + 1; } // SE
+            case COUNTERCLOCKWISE_90 -> { xOffset = -(2 * TILE + 2); zOffset = TILE + 1; } // SW
+            default -> throw new IllegalStateException("Unexpected corner rotation: " + rotation);
+        }
+        return point.offset(xOffset, 0, zOffset);
     }
 
     private static BlockPos vertexWorld(BlockPos center, Vertex vertex) {
@@ -752,6 +718,12 @@ public final class KingdomGenerator {
         for (int z = start.z; z < start.z + depth; z++) for (int x = start.x; x < start.x + width; x++) {
             if (inGrid(x, z)) grid[z][x] = value;
         }
+    }
+
+    private static List<Cell> distinct(List<Cell> cells) {
+        List<Cell> unique = new ArrayList<>();
+        for (Cell cell : cells) if (!unique.contains(cell)) unique.add(cell);
+        return unique;
     }
 
     private static BlockPos gridWorld(BlockPos center, Cell cell) {
@@ -784,6 +756,23 @@ public final class KingdomGenerator {
         }
     }
 
+    private static void markTemplateFootprint(boolean[][] blocked, BlockPos center, StructureTemplate template,
+                                              BlockPos target, Rotation rotation) {
+        BlockPos origin = template.getZeroPositionWithTransform(target, net.minecraft.world.level.block.Mirror.NONE, rotation);
+        var size = template.getSize();
+        boolean quarterTurn = rotation == Rotation.CLOCKWISE_90 || rotation == Rotation.COUNTERCLOCKWISE_90;
+        int width = quarterTurn ? size.getZ() : size.getX();
+        int depth = quarterTurn ? size.getX() : size.getZ();
+        for (int z = 0; z < GRID; z++) for (int x = 0; x < GRID; x++) {
+            int tileX = center.getX() + (x - CENTER) * TILE;
+            int tileZ = center.getZ() + (z - CENTER) * TILE;
+            if (tileX < origin.getX() + width && tileX + TILE > origin.getX()
+                    && tileZ < origin.getZ() + depth && tileZ + TILE > origin.getZ()) {
+                blocked[z][x] = true;
+            }
+        }
+    }
+
     private record Cell(int x, int z) {}
     private record Vertex(int x, int z) {}
     private record BoundaryEdge(Vertex start, Vertex end, EdgeDirection direction, Cell cell, Direction outward) {}
@@ -794,10 +783,7 @@ public final class KingdomGenerator {
     private record FillerShape(StructureTemplate template, Rotation rotation, int width, int depth) {}
     private record FillerSite(Cell cell, StructureTemplate template, Rotation rotation) {}
     private record CornerPlacement(BlockPos target, Rotation rotation) {}
-    private record Plan(boolean[][] footprint, List<GateSite> gates, Cell castleCell, List<Cell> roads,
-                        List<HouseSite> houses, List<FillerSite> fillers) {}
     private record GateSite(Cell cell, Cell inside, Direction direction) {}
-    /** The wall side a gate is on; dx/dz step from the gate cell toward the inside of the town. */
     private enum Direction {
         NORTH(0, 1), EAST(-1, 0), SOUTH(0, -1), WEST(1, 0);
         final int dx, dz;
