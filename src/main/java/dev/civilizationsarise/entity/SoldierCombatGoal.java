@@ -18,7 +18,7 @@ import java.util.EnumSet;
  *   <li>Respects the weapon's real attack cooldown (swords fast, axes slow) instead of a fixed timer.</li>
  *   <li>Jumps before swinging so the hit lands on the way down as a critical hit.</li>
  *   <li>Steps back out of reach after each hit, then comes back in when the weapon is ready.</li>
- *   <li>Circles the target between swings instead of standing still, swapping direction when blocked.</li>
+ *   <li>Holds its distance between swings, stepping in or back without strafing sideways.</li>
  *   <li>Raises its shield while its own weapon recharges, and drops it just before swinging.</li>
  *   <li>Gives up on targets it cannot see for a while, or that drag it too far from its owner.</li>
  * </ul>
@@ -40,8 +40,6 @@ final class SoldierCombatGoal extends Goal {
     private int attackCooldown;
     private int repathDelay;
     private int unseenTicks;
-    private int strafeTicks;
-    private float strafeSide = 1.0F;
     private int backOffTicks;
     private int readyTicks;
     private boolean critPlanned;
@@ -81,7 +79,6 @@ final class SoldierCombatGoal extends Goal {
     public void start() {
         this.repathDelay = 0;
         this.unseenTicks = 0;
-        this.strafeTicks = 0;
         this.backOffTicks = 0;
         this.readyTicks = 0;
         this.critPlanned = rollCrit();
@@ -152,16 +149,11 @@ final class SoldierCombatGoal extends Goal {
         this.readyTicks = 0;
         this.critPlanned = rollCrit();
         this.backOffTicks = 4 + this.npc.getRandom().nextInt(5);
-        if (this.npc.getRandom().nextInt(3) == 0) this.strafeSide = -this.strafeSide;
     }
 
-    /** Waiting for the weapon to recharge: keep spacing, circle the target and block if possible. */
+    /** Waiting for the weapon to recharge: keep spacing (forward or back only) and block if possible. */
     private void circle(LivingEntity target, double distance) {
         this.npc.setSprinting(false);
-        if (--this.strafeTicks <= 0 || this.npc.horizontalCollision) {
-            this.strafeTicks = 15 + this.npc.getRandom().nextInt(30);
-            this.strafeSide = -this.strafeSide;
-        }
 
         float forward;
         if (this.backOffTicks > 0) {
@@ -177,11 +169,9 @@ final class SoldierCombatGoal extends Goal {
 
         boolean blocking = shouldBlock(target, distance);
         if (blocking) raiseShield(); else lowerShield();
-        // Strafe inputs are fractions of walking speed; a raised shield slows to 20% like a player's.
+        // Inputs are fractions of walking speed; a raised shield slows to 20% like a player's. No sideways input.
         float slow = blocking ? BasicNpc.USING_ITEM_SLOWDOWN : 1.0F;
-        // Full sideways input, like a player holding A or D: exactly walking speed (4.3 blocks/s).
-        float sideways = this.strafeSide * slow;
-        this.npc.getMoveControl().strafe(forward * slow, sideways);
+        this.npc.getMoveControl().strafe(forward * slow, 0.0F);
     }
 
     private boolean shouldBlock(LivingEntity target, double distance) {

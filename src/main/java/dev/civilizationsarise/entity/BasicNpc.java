@@ -459,15 +459,15 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
         return this.getHealth() < threshold;
     }
 
-    /** While eating mid-fight, back-pedal away from the enemy and drift sideways, like a player would. */
-    private void backPedalWhileEating() {
+    /** While eating mid-fight, face the enemy and make small side-steps, swapping direction now and then. */
+    private void sideStepWhileEating() {
         LivingEntity target = this.getTarget();
         if (target == null || !target.isAlive() || this.distanceToSqr(target) > 144.0) return;
         this.getLookControl().setLookAt(target, 30.0F, 30.0F);
         this.lookAt(target, 30.0F, 30.0F);
-        if (this.horizontalCollision) this.healingStrafeSide = -this.healingStrafeSide;
-        // Eating slows a player to 20%, so this is a slow shuffle backwards, not a getaway.
-        this.getMoveControl().strafe(-0.9F * USING_ITEM_SLOWDOWN, 0.45F * USING_ITEM_SLOWDOWN * this.healingStrafeSide);
+        if (this.horizontalCollision || this.random.nextInt(15) == 0) this.healingStrafeSide = -this.healingStrafeSide;
+        // Eating slows a player to 20%, so these are small shuffles (under 1 block/s), not a getaway.
+        this.getMoveControl().strafe(0.0F, USING_ITEM_SLOWDOWN * this.healingStrafeSide);
     }
 
     private void beginHealing() {
@@ -530,7 +530,7 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
         @Override public boolean requiresUpdateEveryTick() { return true; }
         @Override public void start() { this.npc.beginHealing(); }
         @Override public void tick() {
-            this.npc.backPedalWhileEating();
+            this.npc.sideStepWhileEating();
             this.npc.tickHealing();
         }
         @Override public void stop() { this.npc.cancelHealing(); }
