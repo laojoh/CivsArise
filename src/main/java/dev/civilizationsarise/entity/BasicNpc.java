@@ -98,8 +98,11 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
     }
 
     /**
-     * Vanilla strafing always runs at a quarter of the mob's speed. Use the full walking speed instead,
-     * so a strafe input of 1.0 moves exactly as fast as a player strafing.
+     * Makes a strafe input of 1.0 move exactly as fast as a walking player.
+     *
+     * Unlike pathing, strafing applies the speed only once (the strafe inputs replace the second factor),
+     * so its ground speed is about 44 * speedModifier * MOVEMENT_SPEED * input. Using the speed attribute
+     * itself as the modifier gives 44 * 0.313^2 = 4.3 blocks/s at full input.
      */
     private static final class PlayerPaceMoveControl extends MoveControl {
         private PlayerPaceMoveControl(Mob mob) {
@@ -109,7 +112,7 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
         @Override
         public void strafe(float forward, float sideways) {
             super.strafe(forward, sideways);
-            this.speedModifier = 1.0;
+            this.speedModifier = this.mob.getAttributeValue(Attributes.MOVEMENT_SPEED);
         }
     }
 
