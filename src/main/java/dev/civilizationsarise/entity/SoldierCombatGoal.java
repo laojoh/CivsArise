@@ -30,8 +30,6 @@ final class SoldierCombatGoal extends Goal {
     private static final double IDEAL_SPACING_MIN = 2.2;
     private static final double IDEAL_SPACING_MAX = 3.4;
     private static final int MAX_UNSEEN_TICKS = 100;
-    private static final double OWNER_LEASH = 32.0;
-    private static final double FORMATION_LEASH = 12.0;
     // Like a player: sprint to reach the fight and to step into a swing (see BasicNpc.WALK_SPEED).
     private static final double APPROACH_SPEED = BasicNpc.SPRINT_MULTIPLIER;
     private static final double STRIKE_SPEED = BasicNpc.SPRINT_MULTIPLIER;
@@ -51,18 +49,17 @@ final class SoldierCombatGoal extends Goal {
 
     @Override
     public boolean canUse() {
-        if (!this.npc.usesMelee() || this.npc.isOrderedToSit()) return false;
-        LivingEntity target = this.npc.getTarget();
-        return target != null && target.isAlive() && this.npc.canAttack(target) && withinLeash(target);
+        // Works under every order (follow, formation, hold); canAttack keeps the fight within that order's range.
+        return this.npc.usesMelee() && this.npc.hasFight();
     }
 
     @Override
     public boolean canContinueToUse() {
-        if (!this.npc.usesMelee() || this.npc.isOrderedToSit()) return false;
+        if (!this.npc.usesMelee()) return false;
         LivingEntity target = this.npc.getTarget();
-        if (target == null || !target.isAlive() || !this.npc.canAttack(target)) return false;
-        if (this.unseenTicks > MAX_UNSEEN_TICKS || !withinLeash(target)) {
-            // Lost the target or chased it too far: drop it so the NPC regroups with its owner.
+        if (target == null || !target.isAlive()) return false;
+        if (this.unseenTicks > MAX_UNSEEN_TICKS || !this.npc.canAttack(target)) {
+            // Lost the target or it left the area this NPC may fight in: drop it and go back to its orders.
             this.npc.disengage(target);
             return false;
         }
@@ -210,13 +207,5 @@ final class SoldierCombatGoal extends Goal {
         double speed = this.npc.getAttributeValue(Attributes.ATTACK_SPEED);
         int ticks = (int) Math.ceil(20.0 / Math.max(0.5, speed));
         return Math.max(6, ticks + this.npc.getRandom().nextInt(3));
-    }
-
-    private boolean withinLeash(LivingEntity target) {
-        if (!this.npc.withinHomeLeash(target)) return false;
-        LivingEntity owner = this.npc.getOwner();
-        if (owner == null || !this.npc.isTame()) return true;
-        if (this.npc.isInFormation()) return target.distanceTo(owner) <= FORMATION_LEASH;
-        return this.npc.distanceTo(owner) <= OWNER_LEASH;
     }
 }

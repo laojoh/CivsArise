@@ -30,7 +30,6 @@ import net.minecraft.world.entity.ai.goal.LookAtPlayerGoal;
 import net.minecraft.world.entity.ai.goal.MoveTowardsRestrictionGoal;
 import net.minecraft.world.entity.ai.goal.RangedBowAttackGoal;
 import net.minecraft.world.entity.ai.goal.RandomLookAroundGoal;
-import net.minecraft.world.entity.ai.goal.SitWhenOrderedToGoal;
 import net.minecraft.world.entity.ai.goal.WaterAvoidingRandomStrollGoal;
 import net.minecraft.world.entity.ai.goal.target.HurtByTargetGoal;
 import net.minecraft.world.entity.ai.goal.target.OwnerHurtByTargetGoal;
@@ -63,6 +62,12 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
     private static final String TAG_HOME_RADIUS = "CivsHomeRadius";
     /** How far past its home area a kingdom soldier will chase an enemy before giving up. */
     private static final double HOME_CHASE_RANGE = 24.0;
+    private static final String TAG_HOLD_POSITION = "CivsHoldPosition";
+    /** How far an owned NPC may fight from its owner (following), its commander or slot (formation), or its spot (hold). */
+    private static final double FOLLOW_LEASH = 32.0;
+    private static final double FORMATION_OWNER_LEASH = 16.0;
+    private static final double FORMATION_SLOT_LEASH = 10.0;
+    private static final double HOLD_LEASH = 16.0;
     private int tier = 0;
     private int enchantmentLevel = 0;
     // Kept as a supply count; the NPC renders one real food item while eating each supply.
@@ -82,6 +87,8 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
     private int shieldCooldown = 0;
     private LivingEntity disengagedFrom;
     private int disengageUntil;
+    // Where a "hold" order was given; the NPC returns here after a fight.
+    private BlockPos holdPosition;
     private int lastAlertTick = -100;
     private float healingStrafeSide = 1.0F;
 
@@ -117,6 +124,8 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
 
         @Override
         public void strafe(float forward, float sideways) {
+            // The vanilla bow goal strafes, which would walk guards off the wall.
+            if (this.mob instanceof BasicNpc npc && npc.wallGuard) return;
             super.strafe(forward, sideways);
             this.speedModifier = this.mob.getAttributeValue(Attributes.MOVEMENT_SPEED);
         }
@@ -148,14 +157,19 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
     protected void registerGoals() {
         this.goalSelector.addGoal(0, new FloatGoal(this));
         this.goalSelector.addGoal(1, new HealingGoal(this));
-        this.goalSelector.addGoal(2, new SitWhenOrderedToGoal(this));
-        // Following and fighting are paused in formation mode so those goals cannot pull NPCs off-slot.
+        // Holding gives way to fighting, then walks the NPC back to its spot.
+        this.goalSelector.addGoal(2, new HoldPositionGoal(this));
         // Player-style melee: crits, shields, strafing and weapon cooldowns (see SoldierCombatGoal).
         this.goalSelector.addGoal(3, new SoldierCombatGoal(this));
         // Wall guards use the same target selection and faction rules, but attack with bows.
         this.goalSelector.addGoal(3, new RangedBowAttackGoal<>(this, 1.0, 35, 48.0F) {
             @Override public boolean canUse() { return wallGuard && super.canUse(); }
             @Override public boolean canContinueToUse() { return wallGuard && super.canContinueToUse(); }
+            @Override public void tick() {
+                super.tick();
+                // Vanilla archers walk toward their target; guards must stay on the wall.
+                getNavigation().stop();
+            }
         });
         this.goalSelector.addGoal(4, new FollowOwnerGoal(this, SPRINT_MULTIPLIER, 6.0F, 2.0F) {
             @Override public boolean canUse() { return !wallGuard && !formationMode && super.canUse(); }
@@ -171,11 +185,12 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
         this.goalSelector.addGoal(7, new LookAtPlayerGoal(this, Player.class, 8.0F));
         this.goalSelector.addGoal(8, new RandomLookAroundGoal(this));
 
-        // Defending the owner and fighting back come first; otherwise pick targets as a squad.
+        // Defending the owner comes first; otherwise pick targets as a squad.
         this.targetSelector.addGoal(0, new OwnerHurtByTargetGoal(this));
         this.targetSelector.addGoal(1, new OwnerHurtTargetGoal(this));
-        this.targetSelector.addGoal(2, new HurtByTargetGoal(this));
-        this.targetSelector.addGoal(3, new SoldierTargetGoal(this));
+        // Above HurtByTargetGoal, which otherwise locks an NPC onto whoever hit it first until that enemy dies.
+        this.targetSelector.addGoal(2, new SoldierTargetGoal(this));
+        this.targetSelector.addGoal(3, new HurtByTargetGoal(this));
     }
 
     @Override
@@ -349,8 +364,7 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
             }
             if (this.shieldCooldown > 0) this.shieldCooldown--;
             // The combat goal handles sprinting and crit jumps; this only hops over obstacles mid-fight.
-            LivingEntity target = this.getTarget();
-            boolean fighting = target != null && target.isAlive() && !this.healingInProgress && !this.isOrderedToSit();
+            boolean fighting = !this.healingInProgress && hasFight();
             if (!fighting && this.isSprinting()) this.setSprinting(false);
             if (fighting && this.onGround() && this.horizontalCollision) {
                 this.getJumpControl().jump();
@@ -362,7 +376,11 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
 
     boolean isWallGuard() { return this.wallGuard; }
 
-    boolean isInFormation() { return this.formationMode; }
+    /** True while this NPC has a living target that its current orders allow it to fight. */
+    boolean hasFight() {
+        LivingEntity target = this.getTarget();
+        return target != null && target.isAlive() && this.canAttack(target);
+    }
 
     boolean usesMelee() { return !this.wallGuard; }
 
@@ -401,6 +419,28 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
         if (this.isTame() || !this.hasRestriction()) return true;
         double reach = this.getRestrictRadius() + HOME_CHASE_RANGE;
         return target.distanceToSqr(this.getRestrictCenter().getCenter()) <= reach * reach;
+    }
+
+    /** Whether fighting this target fits the NPC's current orders, so nobody runs off on their own. */
+    private boolean withinOrders(LivingEntity target) {
+        if (!this.isTame()) return withinHomeLeash(target);
+        if (this.isOrderedToSit() && this.holdPosition != null) {
+            return target.distanceToSqr(this.holdPosition.getCenter()) <= HOLD_LEASH * HOLD_LEASH;
+        }
+        LivingEntity owner = this.getOwner();
+        if (owner == null) return true;
+        if (!this.formationMode) return this.distanceToSqr(owner) <= FOLLOW_LEASH * FOLLOW_LEASH;
+        if (target.distanceToSqr(owner) <= FORMATION_OWNER_LEASH * FORMATION_OWNER_LEASH) return true;
+        // Large formations stretch far behind the owner, so the back rows also defend their own slots.
+        return target.distanceToSqr(formationTargetX(owner), owner.getY(), formationTargetZ(owner))
+                <= FORMATION_SLOT_LEASH * FORMATION_SLOT_LEASH;
+    }
+
+    /** Remembers where a hold order was given. */
+    @Override
+    public void setOrderedToSit(boolean orderedToSit) {
+        super.setOrderedToSit(orderedToSit);
+        this.holdPosition = orderedToSit ? this.blockPosition() : null;
     }
 
     /** Sets the emerald enchantment level (1-4) directly, for spawned kingdom soldiers. */
@@ -451,7 +491,7 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
     }
 
     private boolean canStartHealing() {
-        if (this.tier <= 0 || this.healingSupplies <= 0 || this.healingInProgress || this.isOrderedToSit()) return false;
+        if (this.tier <= 0 || this.healingSupplies <= 0 || this.healingInProgress) return false;
         // Out of combat, top up any missing health. In a fight, keep swinging until below half health.
         LivingEntity target = this.getTarget();
         boolean inCombat = target != null && target.isAlive() && this.distanceToSqr(target) < 256.0;
@@ -534,6 +574,38 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
             this.npc.tickHealing();
         }
         @Override public void stop() { this.npc.cancelHealing(); }
+    }
+
+    /** Sits at the spot where "hold" was ordered, stepping aside for fights and walking back afterwards. */
+    private static final class HoldPositionGoal extends Goal {
+        private final BasicNpc npc;
+        private int timeToRepath;
+
+        private HoldPositionGoal(BasicNpc npc) {
+            this.npc = npc;
+            this.setFlags(EnumSet.of(Flag.MOVE, Flag.JUMP));
+        }
+
+        @Override public boolean canUse() {
+            return this.npc.isTame() && this.npc.isOrderedToSit() && !this.npc.hasFight();
+        }
+        @Override public boolean requiresUpdateEveryTick() { return true; }
+        @Override public void start() { this.timeToRepath = 0; }
+        @Override public void tick() {
+            BlockPos spot = this.npc.holdPosition;
+            boolean away = spot != null && this.npc.distanceToSqr(spot.getBottomCenter()) > 2.25;
+            this.npc.setInSittingPose(!away);
+            if (!away) {
+                this.npc.getNavigation().stop();
+            } else if (--this.timeToRepath <= 0) {
+                this.timeToRepath = 20;
+                this.npc.getNavigation().moveTo(spot.getX() + 0.5, spot.getY(), spot.getZ() + 0.5, 1.0);
+            }
+        }
+        @Override public void stop() {
+            this.npc.setInSittingPose(false);
+            this.npc.getNavigation().stop();
+        }
     }
 
     private static final class FormationGoal extends Goal {
@@ -645,7 +717,7 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
                 && attacker != this && this.tickCount - this.lastAlertTick > 20) {
             this.lastAlertTick = this.tickCount;
             for (BasicNpc ally : this.level().getEntitiesOfClass(BasicNpc.class, this.getBoundingBox().inflate(12.0, 4.0, 12.0),
-                    other -> other != this && this.isAllyOf(other) && other.getTarget() == null && !other.isOrderedToSit())) {
+                    other -> other != this && this.isAllyOf(other) && other.getTarget() == null)) {
                 if (ally.canAttack(attacker)) ally.setTarget(attacker);
             }
         }
@@ -658,10 +730,19 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
         if (target instanceof BasicNpc other && this.isAllyOf(other)) return false;
         if (target instanceof Player player) {
             if (player.isCreative() || player.isSpectator() || this.isOwnedBy(player)) return false;
-            // Hostile NPCs and wall guards attack on sight; peaceful allies only retaliate when hit.
-            if (!this.opposing && !this.wallGuard && this.getLastHurtByMob() != player) return false;
+            // Hostile NPCs and wall guards attack on sight; owned NPCs only fight players who provoked them.
+            if (!this.opposing && !this.wallGuard && !isProvokedBy(player)) return false;
         }
+        if (!withinOrders(target)) return false;
         return super.canAttack(target);
+    }
+
+    /** A player who hit this NPC or its owner, whom the owner recently hit, or whom it is already fighting. */
+    private boolean isProvokedBy(Player player) {
+        if (this.getLastHurtByMob() == player || this.getTarget() == player) return true;
+        LivingEntity owner = this.getOwner();
+        return owner != null && (owner.getLastHurtByMob() == player
+                || (owner.getLastHurtMob() == player && owner.tickCount - owner.getLastHurtMobTimestamp() < 200));
     }
 
     @Override
@@ -676,6 +757,7 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
         tag.putBoolean(TAG_WALL_GUARD, this.wallGuard);
         tag.putBoolean(TAG_FORMATION_MODE, this.formationMode);
         tag.putInt(TAG_FORMATION_SLOT, this.formationSlot);
+        if (this.holdPosition != null) tag.putLong(TAG_HOLD_POSITION, this.holdPosition.asLong());
         // Vanilla does not save a mob's restriction area, so kingdom soldiers store their post here.
         if (this.hasRestriction()) {
             tag.putLong(TAG_HOME, this.getRestrictCenter().asLong());
@@ -694,6 +776,9 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
         this.wallGuard = tag.getBoolean(TAG_WALL_GUARD);
         this.formationMode = tag.getBoolean(TAG_FORMATION_MODE);
         this.formationSlot = Math.max(0, tag.getInt(TAG_FORMATION_SLOT));
+        if (this.isOrderedToSit() && tag.contains(TAG_HOLD_POSITION)) {
+            this.holdPosition = BlockPos.of(tag.getLong(TAG_HOLD_POSITION));
+        }
         if (tag.contains(TAG_HOME) && tag.getInt(TAG_HOME_RADIUS) > 0) {
             this.restrictTo(BlockPos.of(tag.getLong(TAG_HOME)), tag.getInt(TAG_HOME_RADIUS));
         }
