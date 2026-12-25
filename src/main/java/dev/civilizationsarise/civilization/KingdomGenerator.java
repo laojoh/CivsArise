@@ -17,14 +17,12 @@ import net.minecraft.core.Vec3i;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.RandomSource;
-import net.minecraft.world.item.BoneMealItem;
-import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.Mirror;
 import net.minecraft.world.level.block.Rotation;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.level.levelgen.feature.configurations.RandomPatchConfiguration;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructurePlaceSettings;
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate;
@@ -37,63 +35,89 @@ import java.util.Optional;
 import java.util.Random;
 
 /**
- * Builds a Tier VII kingdom in the world from the structures in data/civilizationsarise/structure/t7.
+ * Builds a kingdom from the structures for its tier in data/civilizationsarise/structure.
  * {@link KingdomLayout} plans everything on a grid of five-block tiles; this class only turns that
  * plan into blocks.
  */
 public final class KingdomGenerator {
     private static final int TILE = KingdomLayout.TILE;
-    private static final int MIN_POPULATION = 150;
-    private static final int MAX_POPULATION = 180;
+    public static final int T6_MIN_POPULATION = 130;
+    public static final int T6_MAX_POPULATION = 160;
+    public static final int T7_MIN_POPULATION = 150;
+    public static final int T7_MAX_POPULATION = 180;
     private static final int PLAN_ATTEMPTS = 16;
     /**
-     * t7wall and t7wallgate are 7 blocks thick (5 long) and t7wallcorner is 7 by 7. Each wall
+     * Both tiers use walls and gates 7 blocks thick (5 long) and 7 by 7 corners. Each wall
      * stands on its boundary tile and overhangs the tile's outer edge by the remaining 2 blocks.
      */
     private static final int WALL_THICKNESS = 7;
     private static final int WALL_OVERHANG = WALL_THICKNESS - TILE;
 
-    private static final ResourceLocation CASTLE = structure("t7castlev1");
-    private static final List<ResourceLocation> HOUSES = List.of(structure("t7housev1"), structure("t7housev2"));
-    /** The side each house template's door is on before rotation: v1 faces south, v2 faces east. */
-    private static final List<Integer> HOUSE_DOOR_SIDES = List.of(KingdomLayout.SOUTH, KingdomLayout.EAST);
-    private static final ResourceLocation GARDEN = structure("t7garden");
-    private static final List<ResourceLocation> TREES = List.of(structure("t7tree1"), structure("t7tree2"));
-    private static final List<ResourceLocation> PLANTERS = List.of(
-            structure("t7lilacplanter"), structure("t7peonyplanter"), structure("t7pitcherplanter"),
-            structure("t7roseplanter"), structure("t7sunflowerplanter"));
-    private static final ResourceLocation WALL = structure("t7wall");
-    private static final ResourceLocation CORNER = structure("t7wallcorner");
-    private static final ResourceLocation GATE = structure("t7wallgate");
-    private static final ResourceLocation ROAD = structure("t7road");
+    private record Structures(int minPopulation, int maxPopulation, ResourceLocation castle,
+                              List<ResourceLocation> houses, List<Integer> houseDoorSides,
+                              ResourceLocation garden, List<ResourceLocation> trees,
+                              List<ResourceLocation> planters, ResourceLocation wall,
+                              ResourceLocation corner, ResourceLocation gate, ResourceLocation road) {}
+
+    // Door sides describe the templates before rotation. T6 entrances are treated as south-facing.
+    private static final Structures T6 = structures("t6", T6_MIN_POPULATION, T6_MAX_POPULATION,
+            List.of("housev1", "housev2"), List.of(KingdomLayout.SOUTH, KingdomLayout.SOUTH),
+            List.of("treev1", "treev2"));
+    private static final Structures T7 = structures("t7", T7_MIN_POPULATION, T7_MAX_POPULATION,
+            List.of("housev1", "housev2"), List.of(KingdomLayout.SOUTH, KingdomLayout.EAST),
+            List.of("tree1", "tree2"));
 
     private KingdomGenerator() {}
 
-    private static ResourceLocation structure(String path) {
-        return ResourceLocation.fromNamespaceAndPath(CivilizationsArise.MOD_ID, "t7/" + path);
+    private static ResourceLocation structure(String tier, String name) {
+        return ResourceLocation.fromNamespaceAndPath(CivilizationsArise.MOD_ID, tier + "/" + tier + name);
+    }
+
+    private static Structures structures(String tier, int min, int max, List<String> houses,
+                                         List<Integer> doorSides, List<String> trees) {
+        return new Structures(min, max, structure(tier, "castlev1"),
+                houses.stream().map(name -> structure(tier, name)).toList(), doorSides,
+                structure(tier, "garden"), trees.stream().map(name -> structure(tier, name)).toList(),
+                List.of("lilacplanter", "peonyplanter", "pitcherplanter", "roseplanter", "sunflowerplanter")
+                        .stream().map(name -> structure(tier, name)).toList(),
+                structure(tier, "wall"), structure(tier, "wallcorner"),
+                structure(tier, "wallgate"), structure(tier, "road"));
     }
 
     public record Result(int population, int houses, BlockPos center, int roadTiles, int wallGuards, int soldiers) {}
 
     public static Optional<Result> generate(ServerLevel level, BlockPos center, int population) {
-        if (population < MIN_POPULATION || population > MAX_POPULATION) return Optional.empty();
+        return generate(level, center, population, CivilizationTier.VII);
+    }
+
+    public static Optional<Result> generate(ServerLevel level, BlockPos center, int population, CivilizationTier tier) {
+        Structures structures = switch (tier) {
+            case VI -> T6;
+            case VII -> T7;
+            default -> null;
+        };
+        if (structures == null || population < structures.minPopulation() || population > structures.maxPopulation()) {
+            return Optional.empty();
+        }
         var manager = level.getStructureManager();
-        Optional<StructureTemplate> castle = manager.get(CASTLE);
-        Optional<StructureTemplate> wall = manager.get(WALL);
-        Optional<StructureTemplate> corner = manager.get(CORNER);
-        Optional<StructureTemplate> gate = manager.get(GATE);
-        Optional<StructureTemplate> road = manager.get(ROAD);
-        List<StructureTemplate> houses = load(level, HOUSES);
+        Optional<StructureTemplate> castle = manager.get(structures.castle());
+        Optional<StructureTemplate> wall = manager.get(structures.wall());
+        Optional<StructureTemplate> corner = manager.get(structures.corner());
+        Optional<StructureTemplate> gate = manager.get(structures.gate());
+        Optional<StructureTemplate> road = manager.get(structures.road());
+        List<StructureTemplate> houses = load(level, structures.houses());
         if (castle.isEmpty() || wall.isEmpty() || corner.isEmpty() || gate.isEmpty() || road.isEmpty()
-                || houses.size() != HOUSES.size()) return Optional.empty();
-        StructureTemplate garden = manager.get(GARDEN).orElse(null);
-        List<StructureTemplate> trees = load(level, TREES);
-        List<StructureTemplate> planters = load(level, PLANTERS);
+                || houses.size() != structures.houses().size()) return Optional.empty();
+        StructureTemplate garden = manager.get(structures.garden()).orElse(null);
+        List<StructureTemplate> trees = load(level, structures.trees());
+        List<StructureTemplate> planters = load(level, structures.planters());
 
         List<HouseType> houseTypes = new ArrayList<>();
-        for (int i = 0; i < houses.size(); i++) houseTypes.add(new HouseType(size(houses.get(i)), HOUSE_DOOR_SIDES.get(i)));
+        for (int i = 0; i < houses.size(); i++) {
+            houseTypes.add(new HouseType(size(houses.get(i)), structures.houseDoorSides().get(i)));
+        }
         // The castle's entrance is the middle of its south side.
-        Spec spec = new Spec(MIN_POPULATION, MAX_POPULATION, size(castle.get()), KingdomLayout.SOUTH, houseTypes,
+        Spec spec = new Spec(structures.minPopulation(), structures.maxPopulation(), size(castle.get()), KingdomLayout.SOUTH, houseTypes,
                 trees.stream().map(KingdomGenerator::size).toList(), garden == null ? null : size(garden),
                 planters.stream().map(KingdomGenerator::size).toList());
 
@@ -114,7 +138,7 @@ public final class KingdomGenerator {
             placeTile(level, piece.gate() ? gate.get() : wall.get(), wallPosition(origin, grid, piece),
                     wallRotation(piece), random);
         }
-        place(level, castle.get(), origin, grid, layout.castle(), random);
+        place(level, castle.get(), castleOrigin(origin, tier), grid, layout.castle(), random);
         for (Placement house : layout.houses()) place(level, houses.get(house.variant()), origin, grid, house, random);
         for (Filler filler : layout.fillers()) {
             StructureTemplate template = switch (filler.kind()) {
@@ -124,7 +148,7 @@ public final class KingdomGenerator {
             };
             place(level, template, origin, grid, filler.placement(), random);
         }
-        bonemealGrass(level, origin, layout.interior(), grid);
+        decorateGrass(level, origin, layout.interior(), grid);
         // Corners go last, onto a cleared volume, so they replace the overlapping wall ends cleanly.
         for (Corner cornerPiece : layout.corners()) {
             BlockPos target = cornerPosition(origin, grid, cornerPiece);
@@ -132,8 +156,12 @@ public final class KingdomGenerator {
             clearTemplateVolume(level, corner.get(), target, rotation);
             placeTile(level, corner.get(), target, rotation, random);
         }
-        int wallGuards = spawnWallGuards(level, origin, grid, layout.footprint(), layout.walls(), wall.get());
-        int soldiers = spawnSoldiers(level, origin, grid, layout, castle.get(), population, random);
+        int wallGuards = 0;
+        int soldiers = 0;
+        if (tier == CivilizationTier.VII) {
+            wallGuards = spawnWallGuards(level, origin, grid, layout.footprint(), layout.walls(), wall.get());
+            soldiers = spawnSoldiers(level, origin, grid, layout, castle.get(), population, random);
+        }
         return Optional.of(new Result(population, layout.houses().size(), origin, layout.roads().size(),
                 wallGuards, soldiers));
     }
@@ -230,6 +258,11 @@ public final class KingdomGenerator {
     private static List<StructureTemplate> load(ServerLevel level, List<ResourceLocation> ids) {
         return ids.stream().map(level.getStructureManager()::get)
                 .filter(Optional::isPresent).map(Optional::get).toList();
+    }
+
+    /** The T6 castle includes a foundation layer below its main floor. */
+    public static BlockPos castleOrigin(BlockPos surfacePos, CivilizationTier tier) {
+        return tier == CivilizationTier.VI ? surfacePos.below() : surfacePos;
     }
 
     private static Size size(StructureTemplate template) {
@@ -351,15 +384,28 @@ public final class KingdomGenerator {
         }
     }
 
-    private static void bonemealGrass(ServerLevel level, BlockPos origin, boolean[][] interior, int grid) {
+    /** Adds short grass and biome flowers without growing two-block-tall grass. */
+    private static void decorateGrass(ServerLevel level, BlockPos origin, boolean[][] interior, int grid) {
         int grassY = origin.getY() - 1;
+        RandomSource random = level.random;
         for (int z = 0; z < grid; z++) for (int x = 0; x < grid; x++) {
             if (!interior[z][x]) continue;
             BlockPos tile = vertexWorld(origin, grid, x, z);
             for (int dz = 0; dz < TILE; dz++) for (int dx = 0; dx < TILE; dx++) {
                 BlockPos grassPos = new BlockPos(tile.getX() + dx, grassY, tile.getZ() + dz);
-                if (level.getBlockState(grassPos).is(Blocks.GRASS_BLOCK)) {
-                    BoneMealItem.applyBonemeal(new ItemStack(Items.BONE_MEAL), level, grassPos, null);
+                BlockPos plantPos = grassPos.above();
+                if (!level.getBlockState(grassPos).is(Blocks.GRASS_BLOCK)
+                        || !level.getBlockState(plantPos).isAir() || random.nextInt(3) == 0) continue;
+
+                if (random.nextInt(8) == 0) {
+                    // Use the biome's flower patch, as vanilla grass bonemeal does.
+                    var flowers = level.getBiome(plantPos).value().getGenerationSettings().getFlowerFeatures();
+                    if (!flowers.isEmpty() && flowers.get(0).config() instanceof RandomPatchConfiguration patch) {
+                        patch.feature().value().place(level, level.getChunkSource().getGenerator(), random, plantPos);
+                    }
+                } else {
+                    BlockState shortGrass = Blocks.SHORT_GRASS.defaultBlockState();
+                    if (shortGrass.canSurvive(level, plantPos)) level.setBlock(plantPos, shortGrass, 2);
                 }
             }
         }

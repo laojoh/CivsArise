@@ -25,9 +25,6 @@ import java.util.Comparator;
 import java.util.List;
 
 public final class CivsCommands {
-    private static final ResourceLocation T7_CASTLE = ResourceLocation.fromNamespaceAndPath(
-            CivilizationsArise.MOD_ID, "t7/t7castlev1");
-
     private CivsCommands() {}
 
     public static void register(RegisterCommandsEvent event) {
@@ -58,51 +55,14 @@ public final class CivsCommands {
                         .requires(source -> source.hasPermission(2))
                         .then(Commands.literal("kingdom")
                                 .executes(context -> generateKingdom(context.getSource(), -1))
-                                .then(Commands.argument("population", IntegerArgumentType.integer(150, 180))
+                                .then(Commands.argument("population", IntegerArgumentType.integer(
+                                                KingdomGenerator.T6_MIN_POPULATION, KingdomGenerator.T7_MAX_POPULATION))
                                         .executes(context -> generateKingdom(context.getSource(),
                                                 IntegerArgumentType.getInteger(context, "population")))))
+                        .then(Commands.literal("t6castle")
+                                .executes(context -> generateCastle(context.getSource(), CivilizationTier.VI)))
                         .then(Commands.literal("t7castle")
-                                .executes(context -> {
-                                    var player = context.getSource().getPlayerOrException();
-                                    if (player.level().dimension() != Level.OVERWORLD) {
-                                        context.getSource().sendFailure(Component.literal(
-                                                "The T7 castle can only be generated in the Overworld."));
-                                        return 0;
-                                    }
-
-                                    BlockPos playerPos = player.blockPosition();
-                                    CivilizationTier tier = CivilizationTierCalculator.at(
-                                            player.serverLevel().getSeed(), playerPos.getX(), playerPos.getZ());
-                                    if (tier != CivilizationTier.VII) {
-                                        context.getSource().sendFailure(Component.literal(
-                                                "Move to a Tier VII location (30,000+ blocks from world origin) first."));
-                                        return 0;
-                                    }
-
-                                    var serverLevel = player.serverLevel();
-                                    var template = serverLevel.getStructureManager().get(T7_CASTLE);
-                                    if (template.isEmpty()) {
-                                        context.getSource().sendFailure(Component.literal(
-                                                "Could not load civilizationsarise:t7/t7castlev1."));
-                                        return 0;
-                                    }
-
-                                    int y = serverLevel.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES,
-                                            playerPos.getX(), playerPos.getZ());
-                                    BlockPos placementPos = new BlockPos(playerPos.getX(), y, playerPos.getZ());
-                                    boolean placed = template.get().placeInWorld(serverLevel,
-                                            placementPos, placementPos, new StructurePlaceSettings(),
-                                            serverLevel.random, 2);
-                                    if (!placed) {
-                                        context.getSource().sendFailure(Component.literal(
-                                                "The T7 castle template could not be placed here."));
-                                        return 0;
-                                    }
-
-                                    context.getSource().sendSuccess(() -> Component.literal(
-                                            "Generated the T7 castle at " + placementPos.toShortString() + "."), false);
-                                    return Command.SINGLE_SUCCESS;
-                                })))
+                                .executes(context -> generateCastle(context.getSource(), CivilizationTier.VII))))
                 .then(Commands.literal("spawn")
                         .requires(source -> source.hasPermission(2))
                         .then(Commands.literal("opposing")
@@ -195,36 +155,77 @@ public final class CivsCommands {
 
     private enum NpcOrder { HOLD, FOLLOW, FORMATION }
 
+    private static int generateCastle(net.minecraft.commands.CommandSourceStack source, CivilizationTier tier)
+            throws com.mojang.brigadier.exceptions.CommandSyntaxException {
+        var player = source.getPlayerOrException();
+        String tierName = "T" + tier.level();
+        if (player.level().dimension() != Level.OVERWORLD) {
+            source.sendFailure(Component.literal("The " + tierName + " castle can only be generated in the Overworld."));
+            return 0;
+        }
+        BlockPos playerPos = player.blockPosition();
+        if (CivilizationTierCalculator.at(player.serverLevel().getSeed(), playerPos.getX(), playerPos.getZ()) != tier) {
+            source.sendFailure(Component.literal("Move to a Tier " + tier.numeral() + " location first."));
+            return 0;
+        }
+        String folder = "t" + tier.level();
+        ResourceLocation id = ResourceLocation.fromNamespaceAndPath(
+                CivilizationsArise.MOD_ID, folder + "/" + folder + "castlev1");
+        var level = player.serverLevel();
+        var template = level.getStructureManager().get(id);
+        if (template.isEmpty()) {
+            source.sendFailure(Component.literal("Could not load " + id + "."));
+            return 0;
+        }
+        int y = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, playerPos.getX(), playerPos.getZ());
+        BlockPos placementPos = KingdomGenerator.castleOrigin(new BlockPos(playerPos.getX(), y, playerPos.getZ()), tier);
+        if (!template.get().placeInWorld(level, placementPos, placementPos, new StructurePlaceSettings(), level.random, 2)) {
+            source.sendFailure(Component.literal("The " + tierName + " castle template could not be placed here."));
+            return 0;
+        }
+        source.sendSuccess(() -> Component.literal("Generated the " + tierName + " castle at "
+                + placementPos.toShortString() + "."), false);
+        return Command.SINGLE_SUCCESS;
+    }
+
     private static int generateKingdom(net.minecraft.commands.CommandSourceStack source, int requestedPopulation)
             throws com.mojang.brigadier.exceptions.CommandSyntaxException {
         var player = source.getPlayerOrException();
         if (player.level().dimension() != Level.OVERWORLD) {
-            source.sendFailure(Component.literal("A Tier VII kingdom can only be generated in the Overworld."));
+            source.sendFailure(Component.literal("A kingdom can only be generated in the Overworld."));
             return 0;
         }
         BlockPos playerPos = player.blockPosition();
         CivilizationTier tier = CivilizationTierCalculator.at(
                 player.serverLevel().getSeed(), playerPos.getX(), playerPos.getZ());
-        if (tier != CivilizationTier.VII) {
-            source.sendFailure(Component.literal("Move to a Tier VII location (30,000+ blocks from world origin) first."));
+        if (tier != CivilizationTier.VI && tier != CivilizationTier.VII) {
+            source.sendFailure(Component.literal("Move to a Tier VI or Tier VII location first."));
             return 0;
         }
 
-        int population = requestedPopulation;
-        if (population < 0) population = 150 + player.getRandom().nextInt(31);
+        int min = tier == CivilizationTier.VI ? KingdomGenerator.T6_MIN_POPULATION : KingdomGenerator.T7_MIN_POPULATION;
+        int max = tier == CivilizationTier.VI ? KingdomGenerator.T6_MAX_POPULATION : KingdomGenerator.T7_MAX_POPULATION;
+        if (requestedPopulation >= 0 && (requestedPopulation < min || requestedPopulation > max)) {
+            source.sendFailure(Component.literal("Tier " + tier.numeral() + " population must be " + min + "–" + max + "."));
+            return 0;
+        }
+        int population = requestedPopulation < 0 ? min + player.getRandom().nextInt(max - min + 1) : requestedPopulation;
         int y = player.serverLevel().getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES,
                 playerPos.getX(), playerPos.getZ());
         BlockPos center = new BlockPos(playerPos.getX(), y, playerPos.getZ());
-        var result = KingdomGenerator.generate(player.serverLevel(), center, population);
+        var result = KingdomGenerator.generate(player.serverLevel(), center, population, tier);
         if (result.isEmpty()) {
             source.sendFailure(Component.literal(
-                    "Could not generate the kingdom: check that all Tier VII structure templates loaded and that four straight gate locations are available."));
+                    "Could not generate the kingdom. Check that all Tier " + tier.numeral()
+                            + " required structures loaded and that the layout has four straight gate locations."));
             return 0;
         }
         var kingdom = result.get();
-        source.sendSuccess(() -> Component.literal("Generated a Tier VII kingdom for " + kingdom.population()
+        String garrison = tier == CivilizationTier.VII
+                ? ", " + kingdom.soldiers() + " soldiers and " + kingdom.wallGuards() + " wall guards" : "";
+        source.sendSuccess(() -> Component.literal("Generated a Tier " + tier.numeral() + " kingdom for " + kingdom.population()
                 + " people with " + kingdom.houses() + " houses, four gates, and " + kingdom.roadTiles()
-                + " road tiles, " + kingdom.soldiers() + " soldiers and " + kingdom.wallGuards() + " wall guards at "
+                + " road tiles" + garrison + " at "
                 + kingdom.center().toShortString() + "."), false);
         return Command.SINGLE_SUCCESS;
     }
