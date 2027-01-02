@@ -38,7 +38,11 @@ public record KingdomStructures(CivilizationTier tier, int minPopulation, int ma
 
     /** A structure with an entrance; the door side (a {@link KingdomLayout} side) is before rotation. */
     public record Building(ResourceLocation id, int doorSide) {}
-    public record Walls(ResourceLocation wall, ResourceLocation gate, ResourceLocation corner) {}
+    /**
+     * Inner (concave) corners reuse the outer corner piece turned around. {@code innerCornerShift} moves them
+     * that many blocks diagonally into the town, for walls whose two edges are not equally thick.
+     */
+    public record Walls(ResourceLocation wall, ResourceLocation gate, ResourceLocation corner, int innerCornerShift) {}
     /** Standing height above the castle's base, and the share of the castle garrison posted there. */
     public record CastleFloor(int height, double share) {}
 
@@ -63,7 +67,7 @@ public record KingdomStructures(CivilizationTier tier, int minPopulation, int ma
                 .register();
         new Builder(CivilizationTier.IV, 110, 130, 18)
                 .house("housev1", WEST).house("housev2", NORTH).house("shack", NORTH).landmark("fountain", SOUTH)
-                .farm().planters("planter1", "planter2").walls()
+                .farm().planters("planter1", "planter2").walls(1)
                 .paving(Blocks.POLISHED_DIORITE, Blocks.POLISHED_DIORITE, Blocks.DIORITE)
                 .floor(1, 0.4).floor(10, 0.35).floor(24, 0.25)
                 .register();
@@ -140,7 +144,11 @@ public record KingdomStructures(CivilizationTier tier, int minPopulation, int ma
         Builder garden() { garden = id("garden"); return this; }
         Builder trees(String... names) { trees = ids(names); return this; }
         Builder planters(String... names) { planters = ids(names); return this; }
-        Builder walls() { walls = new Walls(id("wall"), id("wallgate"), id("wallcorner")); return this; }
+        Builder walls() { return walls(0); }
+        Builder walls(int innerCornerShift) {
+            walls = new Walls(id("wall"), id("wallgate"), id("wallcorner"), innerCornerShift);
+            return this;
+        }
         Builder roadStructure() { road = id("road"); return this; }
         Builder paving(Block... blocks) { paving = List.of(blocks); return this; }
         Builder floor(int height, double share) { floors.add(new CastleFloor(height, share)); return this; }

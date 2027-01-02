@@ -19,6 +19,7 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.Mirror;
@@ -29,6 +30,9 @@ import net.minecraft.world.level.levelgen.feature.configurations.RandomPatchConf
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructurePlaceSettings;
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate;
+import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.CollisionContext;
 import org.slf4j.Logger;
 
 import java.util.ArrayList;
@@ -48,6 +52,8 @@ public final class KingdomGenerator {
     private static final int TILE = KingdomLayout.TILE;
     private static final Logger LOGGER = LogUtils.getLogger();
     private static final int PLAN_ATTEMPTS = 16;
+    /** How far outside the wall, in blocks, a guard's post is checked for a clear view of the ground. */
+    private static final int[] GUARD_VIEW_DISTANCES = {6, 10, 15, 22, 30, 40};
     /** The furthest a castle's floor is from the edge of its lot: up to 4 blocks of rounding and 4 empty rows. */
     private static final int MAX_ENTRANCE_GAP = 8;
     /**
@@ -100,6 +106,7 @@ public final class KingdomGenerator {
             place(level, templates.houses().get(house.variant()), origin, grid, house, random);
         }
         for (Filler filler : layout.fillers()) {
+            if (set.walls() != null && touchesShiftedCorner(layout, filler.placement(), set.walls().innerCornerShift())) continue;
             int variant = filler.placement().variant();
             switch (filler.kind()) {
                 case FARM -> place(level, templates.farm(), origin, grid, filler.placement(), random);
@@ -114,7 +121,7 @@ public final class KingdomGenerator {
         if (set.walls() != null) {
             // Corners go last, onto a cleared volume, so they replace the overlapping wall ends cleanly.
             for (Corner cornerPiece : layout.corners()) {
-                BlockPos target = cornerPosition(origin, grid, cornerPiece);
+                BlockPos target = cornerPosition(origin, grid, cornerPiece, set.walls().innerCornerShift());
                 Rotation rotation = cornerRotation(cornerPiece);
                 clearTemplateVolume(level, templates.corner(), target, rotation);
                 placeTile(level, templates.corner(), target, rotation, random);
@@ -245,7 +252,6 @@ public final class KingdomGenerator {
 
             Rotation rotation = wallRotation(piece);
             BlockPos target = wallPosition(origin, grid, piece);
-            BlockPos templateOrigin = wallTemplate.getZeroPositionWithTransform(target, Mirror.NONE, rotation);
             Vec3i size = wallTemplate.getSize();
             boolean quarterTurn = rotation == Rotation.CLOCKWISE_90
                     || rotation == Rotation.COUNTERCLOCKWISE_90;
@@ -255,15 +261,61 @@ public final class KingdomGenerator {
             BasicNpc guard = ModEntities.BASIC_NPC.get().create(level);
             if (guard == null) continue;
             guard.setWallGuard(true);
+            guard.setHarmingArrows(tier == CivilizationTier.VII);
             // Same hostile faction as the kingdom's soldiers, so the two never fight each other.
             guard.setOpposing(true);
             guard.setTierForCommand(KingdomGarrison.kitFor(tier, random).equipment());
             guard.setPersistenceRequired();
-            guard.moveTo(templateOrigin.getX() + width / 2.0, templateOrigin.getY() + size.getY(),
-                    templateOrigin.getZ() + depth / 2.0, wallFacingYaw(piece.side()), 0.0F);
+            Vec3 perch = guardPerch(level, new BoundingBox(target.getX(), target.getY(), target.getZ(),
+                    target.getX() + width - 1, target.getY() + size.getY() - 1, target.getZ() + depth - 1), piece.side());
+            guard.moveTo(perch.x, perch.y, perch.z, wallFacingYaw(piece.side()), 0.0F);
             if (level.addFreshEntity(guard)) spawned++;
         }
         return spawned;
+    }
+
+    /**
+     * A spot on the outer edge of a wall segment's top, since further in the wall itself hides everyone below.
+     * Takes the outermost row a guard can stand on and see the ground from, and the best view along that row,
+     * which is usually a gap in the parapet.
+     */
+    private static Vec3 guardPerch(ServerLevel level, BoundingBox wall, int side) {
+        Direction out = Direction.from2DDataValue((side + 2) % 4);
+        int ground = wall.minY();
+        Vec3 best = new Vec3((wall.minX() + wall.maxX() + 1) / 2.0, wall.maxY() + 1, (wall.minZ() + wall.maxZ() + 1) / 2.0);
+        int bestSeen = 0;
+        int bestEdge = Integer.MAX_VALUE;
+        for (BlockPos column : BlockPos.betweenClosed(wall.minX(), 0, wall.minZ(), wall.maxX(), 0, wall.maxZ())) {
+            for (int y = wall.maxY() + 1; y > wall.maxY() - 3; y--) {
+                BlockPos feet = new BlockPos(column.getX(), y, column.getZ());
+                // Anything exactly one block tall will do, including the stairs some parapets are made of.
+                var floor = level.getBlockState(feet.below()).getCollisionShape(level, feet.below());
+                if (floor.isEmpty() || floor.max(Direction.Axis.Y) != 1.0) continue;
+                // Only stand on the walkway, never on top of the parapet, where a knock would send a guard over the edge.
+                if (y > wall.maxY() || !level.getBlockState(feet).getCollisionShape(level, feet).isEmpty()
+                        || !level.getBlockState(feet.above()).getCollisionShape(level, feet.above()).isEmpty()) break;
+                Vec3 eye = Vec3.atBottomCenterOf(feet).add(0, 1.62, 0);
+                int seen = 0;
+                for (int distance : GUARD_VIEW_DISTANCES) {
+                    Vec3 player = Vec3.atBottomCenterOf(feet.relative(out, distance).atY(ground)).add(0, 1.62, 0);
+                    if (level.clip(new ClipContext(eye, player, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE,
+                            CollisionContext.empty())).getType() == HitResult.Type.MISS) seen++;
+                }
+                int edge = switch (out) {
+                    case NORTH -> feet.getZ() - wall.minZ();
+                    case SOUTH -> wall.maxZ() - feet.getZ();
+                    case WEST -> feet.getX() - wall.minX();
+                    default -> wall.maxX() - feet.getX();
+                };
+                if (seen > 0 && (edge < bestEdge || (edge == bestEdge && seen > bestSeen))) {
+                    bestEdge = edge;
+                    bestSeen = seen;
+                    best = Vec3.atBottomCenterOf(feet);
+                }
+                break;
+            }
+        }
+        return best;
     }
 
     /** Keeps defenders away from corners where the separate corner template covers the wall ends. */
@@ -346,13 +398,30 @@ public final class KingdomGenerator {
     /**
      * Bounding-box minimum of a 7x7 corner. It covers the square where the two wall bands meeting
      * at the vertex cross: the overhang on the outer side of each band and a full tile on the inner.
-     * The same square works for outer and inner corners pointing the same way.
+     * The same square works for outer and inner corners pointing the same way, except that inner ones
+     * move {@code innerShift} blocks diagonally into the town.
      */
-    private static BlockPos cornerPosition(BlockPos origin, int grid, Corner corner) {
+    private static BlockPos cornerPosition(BlockPos origin, int grid, Corner corner, int innerShift) {
         BlockPos vertex = vertexWorld(origin, grid, corner.vertexX(), corner.vertexZ());
         boolean west = corner.quadrant() == 0 || corner.quadrant() == 3;
         boolean north = corner.quadrant() == 0 || corner.quadrant() == 1;
-        return vertex.offset(west ? -WALL_OVERHANG : -TILE, 0, north ? -WALL_OVERHANG : -TILE);
+        int shift = corner.inner() ? innerShift : 0;
+        return vertex.offset(west ? -WALL_OVERHANG + shift : -TILE - shift, 0,
+                north ? -WALL_OVERHANG + shift : -TILE - shift);
+    }
+
+    /** True if an inner corner shifted into the town would cut into this lot. */
+    private static boolean touchesShiftedCorner(Layout layout, Placement lot, int innerShift) {
+        if (innerShift == 0) return false;
+        BoundingBox lotBox = BoundingBox.fromCorners(tileWorld(BlockPos.ZERO, layout.grid(), lot.cell()),
+                tileWorld(BlockPos.ZERO, layout.grid(), new Cell(lot.cell().x() + lot.widthTiles(),
+                        lot.cell().z() + lot.depthTiles())).offset(-1, 0, -1));
+        for (Corner corner : layout.corners()) {
+            if (!corner.inner()) continue;
+            BlockPos min = cornerPosition(BlockPos.ZERO, layout.grid(), corner, innerShift);
+            if (lotBox.intersects(BoundingBox.fromCorners(min, min.offset(WALL_THICKNESS - 1, 0, WALL_THICKNESS - 1)))) return true;
+        }
+        return false;
     }
 
     /**

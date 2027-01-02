@@ -41,6 +41,8 @@ import net.minecraft.sounds.SoundEvents;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.item.alchemy.PotionContents;
+import net.minecraft.world.item.alchemy.Potions;
 import net.minecraft.world.item.enchantment.Enchantment;
 import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.world.item.enchantment.ItemEnchantments;
@@ -62,6 +64,7 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
     private static final String TAG_HOME_RADIUS = "CivsHomeRadius";
     /** How far past its home area a kingdom soldier will chase an enemy before giving up. */
     private static final double HOME_CHASE_RANGE = 24.0;
+    private static final String TAG_HARMING_ARROWS = "CivsHarmingArrows";
     private static final String TAG_HOLD_POSITION = "CivsHoldPosition";
     /** How far an owned NPC may fight from its owner (following), its commander or slot (formation), or its spot (hold). */
     private static final double FOLLOW_LEASH = 32.0;
@@ -75,6 +78,7 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
     private boolean hasTotem = false;
     private boolean opposing = false;
     private boolean wallGuard = false;
+    private boolean harmingArrows = false;
     // Formation orders suppress combat chasing and random wandering until another order is given.
     private boolean formationMode = false;
     private int formationSlot = 0;
@@ -330,19 +334,31 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
         return bow;
     }
 
+    /** Guard arrows fly nearly as fast as a player's, so they reach the ground from the top of a wall. */
+    private static final float GUARD_ARROW_SPEED = 2.5F;
+    /** Damage scales with speed; this keeps a guard's unenchanted arrow as strong as a skeleton's. */
+    private static final double GUARD_ARROW_DAMAGE = 2.0 * 1.6 / GUARD_ARROW_SPEED;
+
     /** Fires an arrow carrying the bow stack so Power, Punch, and Flame are applied on hit. */
     @Override
     public void performRangedAttack(LivingEntity target, float velocity) {
         ItemStack bow = this.getItemBySlot(EquipmentSlot.MAINHAND);
         if (!this.wallGuard || !bow.is(Items.BOW)) return;
 
-        ItemStack arrowStack = new ItemStack(Items.ARROW);
+        // Harming II: a hit only adds the part of the potion's damage above the arrow's own, and Harming I rarely has any.
+        ItemStack arrowStack = this.harmingArrows
+                ? PotionContents.createItemStack(Items.TIPPED_ARROW, Potions.STRONG_HARMING) : new ItemStack(Items.ARROW);
         Arrow arrow = new Arrow(this.level(), this, arrowStack, bow.copy());
         double dx = target.getX() - this.getX();
         double dz = target.getZ() - this.getZ();
         double horizontalDistance = Math.sqrt(dx * dx + dz * dz);
-        double dy = target.getY() + target.getBbHeight() / 3.0 - arrow.getY() + horizontalDistance * 0.2;
-        arrow.shoot(dx, dy, dz, velocity, 14.0F - this.level().getDifficulty().getId() * 4.0F);
+        double dy = target.getY() + target.getBbHeight() / 3.0 - arrow.getY();
+        float speed = GUARD_ARROW_SPEED * velocity;
+        // Aim above the target by as much as gravity (0.05 per tick, per tick) pulls the arrow down on the way.
+        double flightTicks = Math.sqrt(horizontalDistance * horizontalDistance + dy * dy) / speed;
+        dy += 0.025 * flightTicks * flightTicks;
+        arrow.setBaseDamage(GUARD_ARROW_DAMAGE);
+        arrow.shoot(dx, dy, dz, speed, 14.0F - this.level().getDifficulty().getId() * 4.0F);
         this.playSound(SoundEvents.SKELETON_SHOOT, 1.0F,
                 1.0F / (this.random.nextFloat() * 0.4F + 0.8F));
         this.level().addFreshEntity(arrow);
@@ -472,6 +488,11 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
     /** Marks this NPC as a stationary perimeter defender instead of a follower or melee fighter. */
     public void setWallGuard(boolean wallGuard) {
         this.wallGuard = wallGuard;
+    }
+
+    /** Makes a wall guard shoot Arrows of Harming instead of plain ones. */
+    public void setHarmingArrows(boolean harmingArrows) {
+        this.harmingArrows = harmingArrows;
     }
 
     public void setFormationOrder(int slot) {
@@ -755,6 +776,7 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
         tag.putBoolean(TAG_HAS_TOTEM, this.hasTotem);
         tag.putBoolean(TAG_OPPOSING, this.opposing);
         tag.putBoolean(TAG_WALL_GUARD, this.wallGuard);
+        tag.putBoolean(TAG_HARMING_ARROWS, this.harmingArrows);
         tag.putBoolean(TAG_FORMATION_MODE, this.formationMode);
         tag.putInt(TAG_FORMATION_SLOT, this.formationSlot);
         if (this.holdPosition != null) tag.putLong(TAG_HOLD_POSITION, this.holdPosition.asLong());
@@ -774,6 +796,7 @@ public final class BasicNpc extends TamableAnimal implements RangedAttackMob {
         this.hasTotem = tag.getBoolean(TAG_HAS_TOTEM);
         this.opposing = tag.getBoolean(TAG_OPPOSING);
         this.wallGuard = tag.getBoolean(TAG_WALL_GUARD);
+        this.harmingArrows = tag.getBoolean(TAG_HARMING_ARROWS);
         this.formationMode = tag.getBoolean(TAG_FORMATION_MODE);
         this.formationSlot = Math.max(0, tag.getInt(TAG_FORMATION_SLOT));
         if (this.isOrderedToSit() && tag.contains(TAG_HOLD_POSITION)) {
