@@ -2,12 +2,14 @@ package dev.civilizationsarise.command;
 
 import com.mojang.brigadier.Command;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
-import dev.civilizationsarise.CivilizationsArise;
+import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import dev.civilizationsarise.civilization.CivilizationTier;
 import dev.civilizationsarise.civilization.CivilizationTierCalculator;
 import dev.civilizationsarise.civilization.KingdomGenerator;
+import dev.civilizationsarise.civilization.KingdomStructures;
 import dev.civilizationsarise.entity.BasicNpc;
 import dev.civilizationsarise.entity.ModEntities;
+import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
@@ -55,14 +57,11 @@ public final class CivsCommands {
                         .requires(source -> source.hasPermission(2))
                         .then(Commands.literal("kingdom")
                                 .executes(context -> generateKingdom(context.getSource(), -1))
-                                .then(Commands.argument("population", IntegerArgumentType.integer(
-                                                KingdomGenerator.T6_MIN_POPULATION, KingdomGenerator.T7_MAX_POPULATION))
+                                // The allowed range depends on the tier, so generateKingdom checks it.
+                                .then(Commands.argument("population", IntegerArgumentType.integer(1))
                                         .executes(context -> generateKingdom(context.getSource(),
-                                                IntegerArgumentType.getInteger(context, "population")))))
-                        .then(Commands.literal("t6castle")
-                                .executes(context -> generateCastle(context.getSource(), CivilizationTier.VI)))
-                        .then(Commands.literal("t7castle")
-                                .executes(context -> generateCastle(context.getSource(), CivilizationTier.VII))))
+                                                IntegerArgumentType.getInteger(context, "population"))))))
+                .then(castleCommands())
                 .then(Commands.literal("spawn")
                         .requires(source -> source.hasPermission(2))
                         .then(Commands.literal("opposing")
@@ -80,6 +79,17 @@ public final class CivsCommands {
                         .then(Commands.literal("hold").executes(context -> orderOwnedNpcs(context.getSource(), NpcOrder.HOLD)))
                         .then(Commands.literal("follow").executes(context -> orderOwnedNpcs(context.getSource(), NpcOrder.FOLLOW)))
                         .then(Commands.literal("formation").executes(context -> orderOwnedNpcs(context.getSource(), NpcOrder.FORMATION)))));
+    }
+
+    /** /civs generate t2castle, t3castle and so on, one for every tier with structures. */
+    private static LiteralArgumentBuilder<CommandSourceStack> castleCommands() {
+        LiteralArgumentBuilder<CommandSourceStack> generate = Commands.literal("generate")
+                .requires(source -> source.hasPermission(2));
+        for (KingdomStructures set : KingdomStructures.all()) {
+            generate.then(Commands.literal("t" + set.tier().level() + "castle")
+                    .executes(context -> generateCastle(context.getSource(), set)));
+        }
+        return generate;
     }
 
     private static int summonOpposing(net.minecraft.commands.CommandSourceStack source, int count, int tier) {
@@ -155,9 +165,10 @@ public final class CivsCommands {
 
     private enum NpcOrder { HOLD, FOLLOW, FORMATION }
 
-    private static int generateCastle(net.minecraft.commands.CommandSourceStack source, CivilizationTier tier)
+    private static int generateCastle(CommandSourceStack source, KingdomStructures set)
             throws com.mojang.brigadier.exceptions.CommandSyntaxException {
         var player = source.getPlayerOrException();
+        CivilizationTier tier = set.tier();
         String tierName = "T" + tier.level();
         if (player.level().dimension() != Level.OVERWORLD) {
             source.sendFailure(Component.literal("The " + tierName + " castle can only be generated in the Overworld."));
@@ -168,9 +179,7 @@ public final class CivsCommands {
             source.sendFailure(Component.literal("Move to a Tier " + tier.numeral() + " location first."));
             return 0;
         }
-        String folder = "t" + tier.level();
-        ResourceLocation id = ResourceLocation.fromNamespaceAndPath(
-                CivilizationsArise.MOD_ID, folder + "/" + folder + "castlev1");
+        ResourceLocation id = set.castle();
         var level = player.serverLevel();
         var template = level.getStructureManager().get(id);
         if (template.isEmpty()) {
@@ -178,7 +187,7 @@ public final class CivsCommands {
             return 0;
         }
         int y = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, playerPos.getX(), playerPos.getZ());
-        BlockPos placementPos = KingdomGenerator.castleOrigin(new BlockPos(playerPos.getX(), y, playerPos.getZ()), tier);
+        BlockPos placementPos = new BlockPos(playerPos.getX(), y, playerPos.getZ()).below(set.depth());
         if (!template.get().placeInWorld(level, placementPos, placementPos, new StructurePlaceSettings(), level.random, 2)) {
             source.sendFailure(Component.literal("The " + tierName + " castle template could not be placed here."));
             return 0;
@@ -198,13 +207,15 @@ public final class CivsCommands {
         BlockPos playerPos = player.blockPosition();
         CivilizationTier tier = CivilizationTierCalculator.at(
                 player.serverLevel().getSeed(), playerPos.getX(), playerPos.getZ());
-        if (tier != CivilizationTier.VI && tier != CivilizationTier.VII) {
-            source.sendFailure(Component.literal("Move to a Tier VI or Tier VII location first."));
+        KingdomStructures set = KingdomStructures.forTier(tier).orElse(null);
+        if (set == null) {
+            source.sendFailure(Component.literal("Tier " + tier.numeral()
+                    + " has no structures yet. Move further from (0, 0) first."));
             return 0;
         }
 
-        int min = tier == CivilizationTier.VI ? KingdomGenerator.T6_MIN_POPULATION : KingdomGenerator.T7_MIN_POPULATION;
-        int max = tier == CivilizationTier.VI ? KingdomGenerator.T6_MAX_POPULATION : KingdomGenerator.T7_MAX_POPULATION;
+        int min = set.minPopulation();
+        int max = set.maxPopulation();
         if (requestedPopulation >= 0 && (requestedPopulation < min || requestedPopulation > max)) {
             source.sendFailure(Component.literal("Tier " + tier.numeral() + " population must be " + min + "–" + max + "."));
             return 0;
@@ -217,14 +228,13 @@ public final class CivsCommands {
         if (result.isEmpty()) {
             source.sendFailure(Component.literal(
                     "Could not generate the kingdom. Check that all Tier " + tier.numeral()
-                            + " required structures loaded and that the layout has four straight gate locations."));
+                            + " structures loaded (any missing ones are named in the log)."));
             return 0;
         }
         var kingdom = result.get();
-        String garrison = tier == CivilizationTier.VII
-                ? ", " + kingdom.soldiers() + " soldiers and " + kingdom.wallGuards() + " wall guards" : "";
+        String garrison = ", " + kingdom.soldiers() + " soldiers and " + kingdom.wallGuards() + " wall guards";
         source.sendSuccess(() -> Component.literal("Generated a Tier " + tier.numeral() + " kingdom for " + kingdom.population()
-                + " people with " + kingdom.houses() + " houses, four gates, and " + kingdom.roadTiles()
+                + " people with " + kingdom.houses() + " houses, " + (set.walls() == null ? "no walls" : "four gates") + ", " + kingdom.roadTiles()
                 + " road tiles" + garrison + " at "
                 + kingdom.center().toShortString() + "."), false);
         return Command.SINGLE_SUCCESS;

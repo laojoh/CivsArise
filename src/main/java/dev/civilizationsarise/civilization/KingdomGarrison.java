@@ -28,14 +28,6 @@ final class KingdomGarrison {
     private static final int GATE_POST_RADIUS = 4;
     private static final int CASTLE_POST_RADIUS = 6;
     private static final int TOWN_POST_RADIUS = 24;
-    /**
-     * Standing heights of the castle's floors above its base, found by reading t7castlev1: courtyard,
-     * main hall, two upper floors and the two floors at the top of the keep. Each floor gets this share of
-     * the castle garrison, so the keep is still defended even though its floors are small.
-     */
-    private static final int[] CASTLE_FLOORS = {1, 12, 28, 41, 71, 79};
-    private static final double[] CASTLE_FLOOR_SHARE = {0.30, 0.25, 0.20, 0.15, 0.05, 0.05};
-
     private KingdomGarrison() {}
 
     /** Equipment tier (1-4), emerald enchantment level (0-4) and totem for one soldier. */
@@ -61,8 +53,10 @@ final class KingdomGarrison {
      * @param roadSpots the centres of all road tiles
      * @param castle    the castle's placed bounding box; its minY is the castle's base
      */
-    static int spawn(ServerLevel level, CivilizationTier tier, int population, List<BlockPos> gateSpots,
+    static int spawn(ServerLevel level, KingdomStructures set, int population, List<BlockPos> gateSpots,
                      List<BlockPos> roadSpots, BoundingBox castle, RandomSource random) {
+        CivilizationTier tier = set.tier();
+        List<KingdomStructures.CastleFloor> floors = set.castleFloors();
         int spawned = 0;
 
         int gateGuards = Math.min(population, gateSpots.size() * GUARDS_PER_GATE);
@@ -73,10 +67,10 @@ final class KingdomGarrison {
 
         int castleCount = (int) Math.round((population - gateGuards) * CASTLE_SHARE);
         int placedInCastle = 0;
-        for (int floor = 0; floor < CASTLE_FLOORS.length && placedInCastle < castleCount; floor++) {
-            int wanted = floor == CASTLE_FLOORS.length - 1 ? castleCount - placedInCastle
-                    : (int) Math.round(castleCount * CASTLE_FLOOR_SHARE[floor]);
-            List<BlockPos> spots = standingSpots(level, castle, castle.minY() + CASTLE_FLOORS[floor]);
+        for (int floor = 0; floor < floors.size() && placedInCastle < castleCount; floor++) {
+            int wanted = floor == floors.size() - 1 ? castleCount - placedInCastle
+                    : (int) Math.round(castleCount * floors.get(floor).share());
+            List<BlockPos> spots = standingSpots(level, castle, castle.minY() + floors.get(floor).height());
             Collections.shuffle(spots, new java.util.Random(random.nextLong()));
             for (int i = 0; i < wanted && i < spots.size(); i++) {
                 placedInCastle++;

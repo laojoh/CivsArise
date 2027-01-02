@@ -18,9 +18,10 @@ import java.util.Set;
  *   <li>one gate per side, near the middle of that side;</li>
  *   <li>roads from each gate to a central hub, with a single bend where possible;</li>
  *   <li>the castle anywhere clear of the roads, door facing the hub, joined by a branch road;</li>
- *   <li>houses with a one-tile margin from roads, walls, the castle and each other.</li>
+ *   <li>one-off landmarks near the hub, then houses, with a one-tile margin from roads, walls,
+ *       the castle and each other.</li>
  * </ol>
- * Gardens, trees and planters then fill the open lots. This class uses no Minecraft types,
+ * Farms, market stands, gardens, trees and planters then fill the open lots. This class uses no Minecraft types,
  * so the layout can be generated and checked without a running game.
  *
  * <p>Sides and quarter turns share one numbering: 0 = north / no rotation, 1 = east / clockwise 90,
@@ -36,15 +37,22 @@ public final class KingdomLayout {
      * corner pieces at either end never overlap.
      */
     private static final int COARSE = 2;
-    /** Footprint size in coarse cells at the smallest population, and how much it grows by the largest. */
-    private static final int BASE_COARSE_SIZE = 24;
+    /** The largest {@link Spec#baseSize} the grid has room for. */
+    private static final int MAX_BASE_SIZE = 25;
+    /** How many coarse cells the footprint grows by from the smallest population to the largest. */
     private static final int COARSE_GROWTH = 3;
     /** Room for the largest footprint (size + growth + 1 random) plus two coarse cells of margin per side. */
-    private static final int GRID = COARSE * (BASE_COARSE_SIZE + COARSE_GROWTH + 1 + 4);
+    private static final int GRID = COARSE * (MAX_BASE_SIZE + COARSE_GROWTH + 1 + 4);
 
     /** One house per this many residents, as in the prototype. */
     private static final int RESIDENTS_PER_HOUSE = 5;
     private static final int HOUSE_ATTEMPTS = 12;
+    /** One farm per this many residents, for tiers that have farms. */
+    private static final int RESIDENTS_PER_FARM = 12;
+    /** One market stand per this many residents, for tiers that have them. */
+    private static final int RESIDENTS_PER_STAND = 10;
+    /** At most this many planters per resident, so small ones do not cover every free tile. */
+    private static final double PLANTERS_PER_RESIDENT = 0.6;
     /** Trees up to this many square blocks across (t7tree2, 7x8) count as small. */
     private static final int SMALL_TREE_AREA = 80;
     /** One tree per this many free tiles left after houses: few big trees, many small ones. */
@@ -57,9 +65,17 @@ public final class KingdomLayout {
     public record Size(int width, int depth) {}
     public record HouseType(Size size, int doorSide) {}
 
-    /** Block sizes of the templates the layout has to fit. */
-    public record Spec(int minPopulation, int maxPopulation, Size castle, int castleDoorSide,
-                       List<HouseType> houses, List<Size> trees, Size garden, List<Size> planters) {}
+    /**
+     * Block sizes of the templates the layout has to fit. {@code baseSize} is the footprint's width in
+     * coarse cells (ten blocks) at the smallest population. Farm, stand and garden may be null.
+     */
+    public record Spec(int minPopulation, int maxPopulation, int baseSize, Size castle, int castleDoorSide,
+                       List<HouseType> houses, List<HouseType> landmarks, Size farm, HouseType stand,
+                       List<Size> trees, Size garden, List<Size> planters) {
+        public Spec {
+            if (baseSize > MAX_BASE_SIZE) throw new IllegalArgumentException("baseSize is over " + MAX_BASE_SIZE);
+        }
+    }
 
     public record Cell(int x, int z) {}
     /** A wall (or gate) segment on the given side of a boundary tile. */
@@ -72,12 +88,12 @@ public final class KingdomLayout {
     public record Gate(Cell cell, Cell inside, int side) {}
     /** A placed template: its top-left tile, which variant, its rotation, and its rotated size in tiles. */
     public record Placement(Cell cell, int variant, int rotation, int widthTiles, int depthTiles) {}
-    public enum FillerKind { TREE, GARDEN, PLANTER }
+    public enum FillerKind { FARM, STAND, TREE, GARDEN, PLANTER }
     public record Filler(Placement placement, FillerKind kind) {}
 
     public record Layout(int grid, boolean[][] footprint, boolean[][] interior, List<Gate> gates,
                          List<WallPiece> walls, List<Corner> corners, List<Cell> roads, Cell hub,
-                         Placement castle, List<Placement> houses, List<Filler> fillers) {}
+                         Placement castle, List<Placement> landmarks, List<Placement> houses, List<Filler> fillers) {}
 
     private KingdomLayout() {}
 
@@ -140,14 +156,16 @@ public final class KingdomLayout {
         boolean[][] taken = new boolean[GRID][GRID];
         for (Cell road : roadList) taken[road.z][road.x] = true;
         for (Cell cell : castleCells) taken[cell.z][cell.x] = true;
+        List<Placement> landmarks = placeLandmarks(spec, interior, taken, roadList, hub, random);
+        if (landmarks == null) return null;
         List<Placement> houses = placeHouses(spec, population, interior, taken, roadList, random);
         for (Placement house : houses) mark(taken, house);
-        List<Filler> fillers = placeFillers(spec, interior, taken, style, random);
+        List<Filler> fillers = placeFillers(spec, population, interior, taken, roads, style, random);
 
         List<WallPiece> walls = new ArrayList<>();
         List<Corner> corners = new ArrayList<>();
         traceWalls(footprint, gates, walls, corners);
-        return new Layout(GRID, footprint, interior, gates, walls, corners, roadList, hub, castle, houses, fillers);
+        return new Layout(GRID, footprint, interior, gates, walls, corners, roadList, hub, castle, landmarks, houses, fillers);
     }
 
     // ---- Per-kingdom style -------------------------------------------------------------------
@@ -184,7 +202,7 @@ public final class KingdomLayout {
         // Leave two coarse cells clear on every side for the wall overhang and terrain levelling.
         int maxSize = coarseGrid - 4;
         // Stretch one way or the other while keeping about the same area, so the town still fits.
-        double size = BASE_COARSE_SIZE + growth + random.nextInt(3) - 1;
+        double size = spec.baseSize + growth + random.nextInt(3) - 1;
         double stretch = Math.sqrt(style.aspect);
         // Rounder outlines lose their corners; grow them a little to keep roughly the same area.
         double roundness = Math.sqrt(0.88 / superellipseArea(style.curve));
@@ -542,7 +560,48 @@ public final class KingdomLayout {
         };
     }
 
-    // ---- Houses ------------------------------------------------------------------------------
+    // ---- Landmarks and houses ----------------------------------------------------------------
+
+    /** One of each landmark on a lot among the closest to the hub, or null if one does not fit. */
+    private static List<Placement> placeLandmarks(Spec spec, boolean[][] interior, boolean[][] taken,
+                                                  List<Cell> roads, Cell hub, Random random) {
+        List<Placement> placed = new ArrayList<>();
+        for (int variant = 0; variant < spec.landmarks.size(); variant++) {
+            List<Placement> lots = new ArrayList<>();
+            for (int z = 0; z < GRID; z++) for (int x = 0; x < GRID; x++) {
+                Placement lot = bestLot(spec.landmarks.get(variant), variant, x, z, interior, taken, roads, random);
+                if (lot != null) lots.add(lot);
+            }
+            if (lots.isEmpty()) return null;
+            lots.sort((a, b) -> Integer.compare(centerDistance(a, hub), centerDistance(b, hub)));
+            Placement chosen = lots.get(random.nextInt(Math.min(8, lots.size())));
+            placed.add(chosen);
+            mark(taken, chosen);
+        }
+        return placed;
+    }
+
+    private static int centerDistance(Placement p, Cell cell) {
+        return distance(new Cell(p.cell.x + p.widthTiles / 2, p.cell.z + p.depthTiles / 2), cell);
+    }
+
+    /** The building at this tile, turned so its door is as near a road as it can be; null if the lot is not free. */
+    private static Placement bestLot(HouseType type, int variant, int x, int z, boolean[][] interior,
+                                     boolean[][] taken, List<Cell> roads, Random random) {
+        Placement best = null;
+        int bestDistance = Integer.MAX_VALUE;
+        for (int rotation = 0; rotation < 4; rotation++) {
+            Size size = rotated(type.size, rotation);
+            Placement lot = new Placement(new Cell(x, z), variant, rotation, tiles(size.width), tiles(size.depth));
+            if (!lotIsFree(interior, taken, lot)) continue;
+            int doorDistance = nearestRoad(doorCell(lot, type.doorSide), roads);
+            if (doorDistance < bestDistance || (doorDistance == bestDistance && random.nextBoolean())) {
+                best = lot;
+                bestDistance = doorDistance;
+            }
+        }
+        return best;
+    }
 
     private static List<Placement> placeHouses(Spec spec, int population, boolean[][] interior, boolean[][] taken,
                                                List<Cell> roads, Random random) {
@@ -551,19 +610,7 @@ public final class KingdomLayout {
         List<Placement> spots = new ArrayList<>();
         for (int z = 0; z < GRID; z++) for (int x = 0; x < GRID; x++) {
             for (int variant = 0; variant < spec.houses.size(); variant++) {
-                HouseType type = spec.houses.get(variant);
-                Placement best = null;
-                int bestDistance = Integer.MAX_VALUE;
-                for (int rotation = 0; rotation < 4; rotation++) {
-                    Size size = rotated(type.size, rotation);
-                    Placement house = new Placement(new Cell(x, z), variant, rotation, tiles(size.width), tiles(size.depth));
-                    if (!lotIsFree(interior, taken, house)) continue;
-                    int doorDistance = nearestRoad(doorCell(house, type.doorSide), roads);
-                    if (doorDistance < bestDistance || (doorDistance == bestDistance && random.nextBoolean())) {
-                        best = house;
-                        bestDistance = doorDistance;
-                    }
-                }
+                Placement best = bestLot(spec.houses.get(variant), variant, x, z, interior, taken, roads, random);
                 if (best != null) spots.add(best);
             }
         }
@@ -636,12 +683,27 @@ public final class KingdomLayout {
         return nearest;
     }
 
-    // ---- Gardens, trees and planters -----------------------------------------------------------
+    // ---- Farms, stands, gardens, trees and planters -----------------------------------------------------------
 
-    private static List<Filler> placeFillers(Spec spec, boolean[][] interior, boolean[][] taken, Style style, Random random) {
+    private static List<Filler> placeFillers(Spec spec, int population, boolean[][] interior, boolean[][] taken,
+                                             Set<Cell> roads, Style style, Random random) {
         List<Filler> placed = new ArrayList<>();
         List<Cell> positions = new ArrayList<>();
         for (int z = 0; z < GRID; z++) for (int x = 0; x < GRID; x++) positions.add(new Cell(x, z));
+
+        if (spec.stand != null) placeStands(spec.stand, population, interior, taken, roads, positions, placed, random);
+        if (spec.farm != null) {
+            int wanted = Math.max(1, population / RESIDENTS_PER_FARM);
+            Collections.shuffle(positions, random);
+            for (Cell cell : positions) {
+                if (wanted == 0) break;
+                Placement farm = fit(spec.farm, 0, random.nextInt(2), cell, interior, taken);
+                if (farm == null) continue;
+                placed.add(new Filler(farm, FillerKind.FARM));
+                mark(taken, farm);
+                wanted--;
+            }
+        }
 
         // Order matters: each kind can only use lots the ones before it left. Big trees go in first
         // and widely spaced, then gardens, then many small trees (t7tree2), then planters.
@@ -670,8 +732,10 @@ public final class KingdomLayout {
                 interior, taken, positions, placed, random);
 
         if (!spec.planters.isEmpty()) {
+            int left = (int) (population * PLANTERS_PER_RESIDENT);
             Collections.shuffle(positions, random);
             for (Cell cell : positions) {
+                if (left == 0) break;
                 int variant = random.nextInt(spec.planters.size());
                 int first = random.nextInt(2);
                 for (int r = 0; r < 2; r++) {
@@ -679,11 +743,30 @@ public final class KingdomLayout {
                     if (planter == null) continue;
                     placed.add(new Filler(planter, FillerKind.PLANTER));
                     mark(taken, planter);
+                    left--;
                     break;
                 }
             }
         }
         return placed;
+    }
+
+    /** Market stands on free tiles right beside a road, open side towards it. */
+    private static void placeStands(HouseType stand, int population, boolean[][] interior, boolean[][] taken,
+                                    Set<Cell> roads, List<Cell> positions, List<Filler> placed, Random random) {
+        int wanted = Math.max(1, population / RESIDENTS_PER_STAND);
+        Collections.shuffle(positions, random);
+        for (Cell cell : positions) {
+            if (wanted == 0) return;
+            for (int rotation = 0; rotation < 4; rotation++) {
+                Placement spot = fit(stand.size, 0, rotation, cell, interior, taken);
+                if (spot == null || !roads.contains(doorCell(spot, stand.doorSide))) continue;
+                placed.add(new Filler(spot, FillerKind.STAND));
+                mark(taken, spot);
+                wanted--;
+                break;
+            }
+        }
     }
 
     private static Placement fit(Size size, int variant, int rotation, Cell cell, boolean[][] interior, boolean[][] taken) {
