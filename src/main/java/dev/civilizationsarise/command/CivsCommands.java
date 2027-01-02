@@ -179,7 +179,7 @@ public final class CivsCommands {
             source.sendFailure(Component.literal("Move to a Tier " + tier.numeral() + " location first."));
             return 0;
         }
-        ResourceLocation id = set.castle();
+        ResourceLocation id = set.castle().id();
         var level = player.serverLevel();
         var template = level.getStructureManager().get(id);
         if (template.isEmpty()) {

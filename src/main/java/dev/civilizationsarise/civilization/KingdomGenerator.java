@@ -51,8 +51,9 @@ import java.util.function.Function;
 public final class KingdomGenerator {
     private static final int TILE = KingdomLayout.TILE;
     private static final Logger LOGGER = LogUtils.getLogger();
-    private static final int PLAN_ATTEMPTS = 16;
+    private static final int PLAN_ATTEMPTS = 64;
     /** How far outside the wall, in blocks, a guard's post is checked for a clear view of the ground. */
+    private static final int GUARD_EDGE_INSET = 1;
     private static final int[] GUARD_VIEW_DISTANCES = {6, 10, 15, 22, 30, 40};
     /** The furthest a castle's floor is from the edge of its lot: up to 4 blocks of rounding and 4 empty rows. */
     private static final int MAX_ENTRANCE_GAP = 8;
@@ -91,22 +92,22 @@ public final class KingdomGenerator {
         for (Cell roadCell : layout.roads()) {
             placeRoad(level, templates.road(), set.paving(), tileWorld(origin, grid, roadCell), random);
         }
-        if (set.walls() != null) {
+        if (set.walls() != null && !set.walls().palisade()) {
             for (WallPiece piece : layout.walls()) {
-                placeTile(level, piece.gate() ? templates.gate() : templates.wall(), wallPosition(origin, grid, piece),
+                placeTile(level, piece.gate() ? templates.gate() : templates.wall(), wallPosition(ground, grid, piece),
                         wallRotation(piece), random);
             }
         }
         place(level, templates.castle(), origin, grid, layout.castle(), random);
-        paveCastleEntrance(level, templates.road(), set.paving(), origin, grid, layout.castle(), random);
+        paveCastleEntrance(level, set, templates, origin, grid, layout.castle(), random);
         for (Placement landmark : layout.landmarks()) {
             place(level, templates.landmarks().get(landmark.variant()), origin, grid, landmark, random);
         }
         for (Placement house : layout.houses()) {
-            place(level, templates.houses().get(house.variant()), origin, grid, house, random);
+            boolean onGround = set.houses().get(house.variant()).onGround();
+            place(level, templates.houses().get(house.variant()), onGround ? ground : origin, grid, house, random);
         }
         for (Filler filler : layout.fillers()) {
-            if (set.walls() != null && touchesShiftedCorner(layout, filler.placement(), set.walls().innerCornerShift())) continue;
             int variant = filler.placement().variant();
             switch (filler.kind()) {
                 case FARM -> place(level, templates.farm(), origin, grid, filler.placement(), random);
@@ -117,18 +118,20 @@ public final class KingdomGenerator {
                 case PLANTER -> place(level, templates.planters().get(variant), origin, grid, filler.placement(), random);
             }
         }
-        decorateGrass(level, ground, set.walls() == null ? layout.footprint() : layout.interior(), grid);
-        if (set.walls() != null) {
+        boolean stoneWalls = set.walls() != null && !set.walls().palisade();
+        if (set.walls() != null && set.walls().palisade()) placePalisade(level, templates, ground, grid, layout, random);
+        decorateGrass(level, ground, stoneWalls ? layout.interior() : layout.footprint(), grid);
+        if (stoneWalls) {
             // Corners go last, onto a cleared volume, so they replace the overlapping wall ends cleanly.
             for (Corner cornerPiece : layout.corners()) {
-                BlockPos target = cornerPosition(origin, grid, cornerPiece, set.walls().innerCornerShift());
+                BlockPos target = cornerPosition(ground, grid, cornerPiece);
                 Rotation rotation = cornerRotation(cornerPiece);
                 clearTemplateVolume(level, templates.corner(), target, rotation);
                 placeTile(level, templates.corner(), target, rotation, random);
             }
         }
-        int wallGuards = set.walls() == null ? 0
-                : spawnWallGuards(level, tier, origin, grid, layout.footprint(), layout.walls(), templates.wall(), random);
+        int wallGuards = !stoneWalls ? 0
+                : spawnWallGuards(level, tier, ground, grid, layout.footprint(), layout.walls(), templates.wall(), random);
         int soldiers = spawnSoldiers(level, set, origin, grid, layout, templates.castle(), population, random);
         return Optional.of(new Result(population, layout.houses().size(), ground, layout.roads().size(),
                 wallGuards, soldiers));
@@ -149,7 +152,7 @@ public final class KingdomGenerator {
                 return template;
             };
             KingdomStructures.Walls walls = set.walls();
-            Templates templates = new Templates(get.apply(set.castle()),
+            Templates templates = new Templates(get.apply(set.castle().id()),
                     get.apply(walls == null ? null : walls.wall()), get.apply(walls == null ? null : walls.gate()),
                     get.apply(walls == null ? null : walls.corner()), get.apply(set.road()),
                     set.houses().stream().map(KingdomStructures.Building::id).map(get).toList(),
@@ -164,7 +167,7 @@ public final class KingdomGenerator {
         }
 
         Spec spec(KingdomStructures set) {
-            return new Spec(set.minPopulation(), set.maxPopulation(), set.baseSize(), size(castle), KingdomLayout.SOUTH,
+            return new Spec(set.minPopulation(), set.maxPopulation(), set.baseSize(), size(castle), set.castle().doorSide(),
                     types(houses, set.houses()), types(landmarks, set.landmarks()),
                     farm == null ? null : size(farm),
                     stand == null ? null : new HouseType(size(stand), set.stand().orElseThrow().doorSide()),
@@ -197,11 +200,14 @@ public final class KingdomGenerator {
      * Castles rarely fill their tiles exactly, which leaves a strip of grass between the branch road and
      * the castle's floor. Carries the road on, five blocks wide, until it meets that floor.
      */
-    private static void paveCastleEntrance(ServerLevel level, StructureTemplate road, List<Block> paving, BlockPos origin,
+    private static void paveCastleEntrance(ServerLevel level, KingdomStructures set, Templates templates, BlockPos origin,
                                            int grid, Placement castle, RandomSource random) {
-        BlockPos door = tileWorld(origin, grid, KingdomLayout.doorCell(castle, KingdomLayout.SOUTH));
-        Direction inward = Direction.NORTH;
-        for (int i = 0; i < castle.rotation(); i++) inward = inward.getClockWise();
+        BlockPos door = tileWorld(origin, grid, KingdomLayout.doorCell(castle, set.castle().doorSide()));
+        // Side n faces out towards 2D direction n + 2, so n itself is the direction back into the castle.
+        Direction inward = Direction.from2DDataValue((set.castle().doorSide() + castle.rotation()) % 4);
+        List<Block> paving = set.paving();
+        StructureTemplate road = templates.road();
+        int gap = set.sunken() ? roundingGap(templates.castle(), castle, inward) : 0;
         Direction across = inward.getClockWise();
         BlockPos center = door.offset(TILE / 2, 0, TILE / 2);
         BlockState roadBlock = road == null ? null : level.getBlockState(center);
@@ -209,8 +215,10 @@ public final class KingdomGenerator {
             for (int step = TILE / 2 + 1; step <= TILE / 2 + MAX_ENTRANCE_GAP; step++) {
                 BlockPos pos = center.relative(across, lane).relative(inward, step);
                 BlockState current = level.getBlockState(pos);
-                // Sunken kingdoms replace the ground itself; otherwise stop at the first castle block.
-                if (!current.isAir() && !current.is(Blocks.GRASS_BLOCK) && !current.is(Blocks.DIRT)) break;
+                // Stop at the castle's first floor block. Sunken ones can have a grass floor, and always fill
+                // their lot up to rounding, so there only pave that rounding.
+                if (set.sunken() ? step > TILE / 2 + gap
+                        : !current.isAir()) break;
                 level.setBlock(pos, roadBlock != null ? roadBlock
                         : paving.get(random.nextInt(paving.size())).defaultBlockState(), 2);
             }
@@ -236,6 +244,50 @@ public final class KingdomGenerator {
         BoundingBox castleBox = castle.getBoundingBox(new StructurePlaceSettings().setRotation(rotation),
                 castle.getZeroPositionWithTransform(castleTarget, Mirror.NONE, rotation));
         return KingdomGarrison.spawn(level, set, population, gateSpots, roadSpots, castleBox, random);
+    }
+
+    /**
+     * Builds a one-block-thick palisade along the outer edge of the boundary tiles. Gates and corners go in
+     * after the walls, onto cleared ground, because both overlap the wall segments next to them.
+     */
+    private static void placePalisade(ServerLevel level, Templates templates, BlockPos ground, int grid,
+                                      Layout layout, RandomSource random) {
+        for (WallPiece piece : layout.walls()) {
+            if (piece.gate()) continue;
+            int inset = TILE - templates.wall().getSize().getX();
+            placeTile(level, templates.wall(), palisadePosition(ground, grid, piece, inset), wallRotation(piece), random);
+        }
+        for (Corner corner : layout.corners()) {
+            BlockPos vertex = vertexWorld(ground, grid, corner.vertexX(), corner.vertexZ());
+            boolean west = corner.quadrant() == 0 || corner.quadrant() == 3;
+            boolean north = corner.quadrant() == 0 || corner.quadrant() == 1;
+            // Outer corners fill their boundary tile. Inner ones put their post where the two log lines would
+            // otherwise only touch diagonally, with their arms lying along those lines.
+            int near = corner.inner() ? 1 - TILE : 0, far = corner.inner() ? -1 : -TILE;
+            BlockPos target = vertex.offset(west ? near : far, 0, north ? near : far);
+            // The piece is a south-west corner; a quarter turn makes it the north-west one cornerRotation expects.
+            Rotation rotation = cornerRotation(corner).getRotated(Rotation.CLOCKWISE_90);
+            clearTemplateVolume(level, templates.corner(), target, rotation);
+            placeTile(level, templates.corner(), target, rotation, random);
+        }
+        for (WallPiece piece : layout.walls()) {
+            if (!piece.gate()) continue;
+            boolean alongX = piece.side() == KingdomLayout.NORTH || piece.side() == KingdomLayout.SOUTH;
+            Rotation rotation = alongX ? Rotation.NONE : Rotation.CLOCKWISE_90;
+            BlockPos target = palisadePosition(ground, grid, piece, TILE - 1);
+            clearTemplateVolume(level, templates.gate(), target, rotation);
+            placeTile(level, templates.gate(), target, rotation, random);
+        }
+    }
+
+    /** Puts a palisade piece flush with the outer edge of its tile; inset is the tile's width minus the piece's. */
+    private static BlockPos palisadePosition(BlockPos ground, int grid, WallPiece piece, int inset) {
+        BlockPos tile = tileWorld(ground, grid, piece.cell());
+        return switch (piece.side()) {
+            case KingdomLayout.EAST -> tile.offset(inset, 0, 0);
+            case KingdomLayout.SOUTH -> tile.offset(0, 0, inset);
+            default -> tile;
+        };
     }
 
     private static BlockPos tileCenter(BlockPos origin, int grid, Cell cell) {
@@ -275,16 +327,16 @@ public final class KingdomGenerator {
     }
 
     /**
-     * A spot on the outer edge of a wall segment's top, since further in the wall itself hides everyone below.
-     * Takes the outermost row a guard can stand on and see the ground from, and the best view along that row,
-     * which is usually a gap in the parapet.
+     * A spot in the wall's battlements: one block in from its outer face, where the ground outside is still in
+     * view, and in the gap along that row with the best view. The outermost row itself is only a narrow lip
+     * outside the battlements, and further in the wall hides everyone below.
      */
     private static Vec3 guardPerch(ServerLevel level, BoundingBox wall, int side) {
         Direction out = Direction.from2DDataValue((side + 2) % 4);
         int ground = wall.minY();
         Vec3 best = new Vec3((wall.minX() + wall.maxX() + 1) / 2.0, wall.maxY() + 1, (wall.minZ() + wall.maxZ() + 1) / 2.0);
         int bestSeen = 0;
-        int bestEdge = Integer.MAX_VALUE;
+        int bestMisplaced = Integer.MAX_VALUE;
         for (BlockPos column : BlockPos.betweenClosed(wall.minX(), 0, wall.minZ(), wall.maxX(), 0, wall.maxZ())) {
             for (int y = wall.maxY() + 1; y > wall.maxY() - 3; y--) {
                 BlockPos feet = new BlockPos(column.getX(), y, column.getZ());
@@ -307,8 +359,9 @@ public final class KingdomGenerator {
                     case WEST -> feet.getX() - wall.minX();
                     default -> wall.maxX() - feet.getX();
                 };
-                if (seen > 0 && (edge < bestEdge || (edge == bestEdge && seen > bestSeen))) {
-                    bestEdge = edge;
+                int misplaced = Math.abs(edge - GUARD_EDGE_INSET);
+                if (seen > 0 && (misplaced < bestMisplaced || (misplaced == bestMisplaced && seen > bestSeen))) {
+                    bestMisplaced = misplaced;
                     bestSeen = seen;
                     best = Vec3.atBottomCenterOf(feet);
                 }
@@ -349,6 +402,14 @@ public final class KingdomGenerator {
             case KingdomLayout.SOUTH -> 0.0F;
             default -> 90.0F;
         };
+    }
+
+    /** Blocks between the door side of a sunken castle and the edge of its lot. */
+    private static int roundingGap(StructureTemplate castle, Placement lot, Direction inward) {
+        // Structures start at their lot's north-west, so only the south and east sides have a gap.
+        if (inward != Direction.NORTH && inward != Direction.WEST) return 0;
+        Size size = KingdomLayout.rotated(size(castle), lot.rotation());
+        return inward == Direction.NORTH ? lot.depthTiles() * TILE - size.depth() : lot.widthTiles() * TILE - size.width();
     }
 
     private static Size size(StructureTemplate template) {
@@ -398,30 +459,13 @@ public final class KingdomGenerator {
     /**
      * Bounding-box minimum of a 7x7 corner. It covers the square where the two wall bands meeting
      * at the vertex cross: the overhang on the outer side of each band and a full tile on the inner.
-     * The same square works for outer and inner corners pointing the same way, except that inner ones
-     * move {@code innerShift} blocks diagonally into the town.
+     * The same square works for outer and inner corners pointing the same way.
      */
-    private static BlockPos cornerPosition(BlockPos origin, int grid, Corner corner, int innerShift) {
+    private static BlockPos cornerPosition(BlockPos origin, int grid, Corner corner) {
         BlockPos vertex = vertexWorld(origin, grid, corner.vertexX(), corner.vertexZ());
         boolean west = corner.quadrant() == 0 || corner.quadrant() == 3;
         boolean north = corner.quadrant() == 0 || corner.quadrant() == 1;
-        int shift = corner.inner() ? innerShift : 0;
-        return vertex.offset(west ? -WALL_OVERHANG + shift : -TILE - shift, 0,
-                north ? -WALL_OVERHANG + shift : -TILE - shift);
-    }
-
-    /** True if an inner corner shifted into the town would cut into this lot. */
-    private static boolean touchesShiftedCorner(Layout layout, Placement lot, int innerShift) {
-        if (innerShift == 0) return false;
-        BoundingBox lotBox = BoundingBox.fromCorners(tileWorld(BlockPos.ZERO, layout.grid(), lot.cell()),
-                tileWorld(BlockPos.ZERO, layout.grid(), new Cell(lot.cell().x() + lot.widthTiles(),
-                        lot.cell().z() + lot.depthTiles())).offset(-1, 0, -1));
-        for (Corner corner : layout.corners()) {
-            if (!corner.inner()) continue;
-            BlockPos min = cornerPosition(BlockPos.ZERO, layout.grid(), corner, innerShift);
-            if (lotBox.intersects(BoundingBox.fromCorners(min, min.offset(WALL_THICKNESS - 1, 0, WALL_THICKNESS - 1)))) return true;
-        }
-        return false;
+        return vertex.offset(west ? -WALL_OVERHANG : -TILE, 0, north ? -WALL_OVERHANG : -TILE);
     }
 
     /**
